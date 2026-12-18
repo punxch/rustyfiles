@@ -30,6 +30,12 @@ pub fn on() -> bool {
     state().is_some()
 }
 
+pub fn grid(pane: u64, seq: u64, event: &'static str) {
+    if on() {
+        mark(&format!("gridthumb pane={pane} seq={seq} {event}"));
+    }
+}
+
 /// One line. Cheap to call when off (returns before the text is built if the caller checks `on()` first).
 pub fn mark(text: &str) {
     let Some((t0, f)) = state() else { return };

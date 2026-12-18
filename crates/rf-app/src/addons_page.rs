@@ -809,7 +809,7 @@ fn remove(id: String, cx: &mut App) {
                     let _ = rpc.call("aria2.shutdown", vec![]);
                 }
             }
-            if let Some(dir) = addons::dir_of(&id) {
+            if id != crate::preview_provider::ID && let Some(dir) = addons::dir_of(&id) {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while std::time::Instant::now() < until && !rf_win::folder_procs::running_in(&dir).is_empty() {
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1634,7 +1634,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             let mut row = h_flex().gap_2().flex_wrap().items_center();
             // a program of its own (HyperTask): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
             // to start it"). HyperDownload is not: it runs in the background and its window is the app's Downloads page.
-            let program = (id != crate::hyperdownload::ID && id != "hyperdrive").then(|| addons::program(&id)).flatten();
+            let program = (id != crate::hyperdownload::ID && id != "hyperdrive" && id != crate::preview_provider::ID).then(|| addons::program(&id)).flatten();
             let can_open = program.is_some();
             if let Some(exe) = program {
                 // hypersnip's own start is its settings window, so its card says so with a Settings button, and Open takes a snip

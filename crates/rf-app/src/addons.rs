@@ -881,6 +881,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         }
         return Err(format!("{exe} is not in the zip"));
     }
+    let _preview = crate::preview_provider::lock_for_addon_change(&info.id);
     let target = dir.join(&info.version);
     let _ = std::fs::remove_dir_all(&target);
     std::fs::rename(&package, &target).map_err(|e| e.to_string())?;
@@ -914,6 +915,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
 
 /// Removes `id` (its folder; its own data elsewhere stays).
 pub fn remove(id: &str) -> Result<(), String> {
+    let _preview = crate::preview_provider::lock_for_addon_change(id);
     let dir = dir_of(id).ok_or("no folder for add-ons")?;
     // (with its browser extension, which may still be in rustyfiles' own folder: see [`extension_dir`])
     if let Some(old) = old_root().map(|r| r.join(id)).filter(|o| *o != dir && o.is_dir()) {
@@ -997,6 +999,51 @@ mod hypersnip_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an empty rf-grid-test-* profile, two local manifests and RF_GRID_TEST_VIDEO"]
+    fn gridthumb_install_update_remove_and_restore() {
+        use crate::preview_provider::{self as grid, ID};
+        use std::sync::atomic::AtomicBool;
+        let profile = std::path::PathBuf::from(std::env::var_os("RUSTYFILES_CONFIG_DIR").unwrap());
+        assert!(profile.is_absolute() && profile.file_name().unwrap().to_string_lossy().starts_with("rf-grid-test-"));
+        assert_eq!(super::root().unwrap(), profile.join("addons"));
+        assert!(!profile.join("addons").exists());
+        let manifest = std::path::PathBuf::from(std::env::var_os("RUSTYFILES_ADDONS_MANIFEST").unwrap());
+        assert!(manifest.is_absolute() && manifest.is_file());
+        let video = std::path::PathBuf::from(std::env::var_os("RF_GRID_TEST_VIDEO").unwrap());
+        let current = super::fetch_manifest().unwrap().addons.into_iter().find(|a| a.id == ID).unwrap();
+        assert!(std::path::Path::new(&current.file().unwrap().url).is_absolute());
+        let previous_list = std::path::PathBuf::from(std::env::var_os("RF_GRID_PREVIOUS_MANIFEST").unwrap());
+        let manifest: super::Manifest = serde_json::from_slice(&std::fs::read(previous_list).unwrap()).unwrap();
+        let previous = manifest.addons.into_iter().find(|a| a.id == ID).unwrap();
+        assert!(std::path::Path::new(&previous.file().unwrap().url).is_absolute());
+        assert!(super::newer(&current.version, &previous.version));
+        assert_ne!(current.file().unwrap().sha256, previous.file().unwrap().sha256);
+        let mut corrupt = current.clone();
+        corrupt.files.get_mut(super::arch()).unwrap().sha256 = "0".repeat(64);
+        let install = |info| super::install(info, &|_, _| {}, &|| false);
+        let pane = grid::new_pane();
+        let preview = |seq| grid::load(&video, pane, seq, &AtomicBool::new(false)).map(|img| img.height());
+        assert_eq!(preview(1), None);
+        assert!(install(&corrupt).unwrap_err().contains("SHA-256"));
+        assert!(super::program(ID).is_none());
+        install(&previous).unwrap();
+        assert_eq!(preview(2), Some(480));
+        assert!(install(&corrupt).unwrap_err().contains("SHA-256"));
+        assert_eq!(super::installed(ID).unwrap().version, previous.version);
+        assert_eq!(preview(3), Some(480));
+        install(&current).unwrap();
+        assert_eq!(super::installed(ID).unwrap().version, current.version);
+        assert_eq!(preview(4), Some(480));
+        super::remove(ID).unwrap();
+        assert_eq!(preview(5), None);
+        install(&previous).unwrap();
+        assert_eq!(preview(6), Some(480));
+        super::remove(ID).unwrap();
+        assert!(super::program(ID).is_none());
+    }
+
     #[test]
     fn an_addons_systems_come_from_the_names_of_its_files() {
         let parse = |files: &str| -> super::AddonInfo {
