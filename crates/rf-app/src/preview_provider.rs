@@ -27,7 +27,7 @@ pub fn candidate(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub use client::{epoch, load, lock_for_addon_change, shutdown};
+pub use client::{after_run, epoch, load, lock_for_addon_change, shutdown};
 
 #[cfg(not(windows))]
 pub fn lock_for_addon_change(_: &str) {}
@@ -77,10 +77,17 @@ mod client {
 
     pub fn shutdown() {
         let old = EPOCH.fetch_add(1, Ordering::AcqRel);
-        std::thread::spawn(move || {
-            let mut slot = SERVICE.lock();
-            if slot.as_ref().is_some_and(|s| s.epoch <= old) && let Some(s) = slot.take() { s.stop(); }
-        });
+        std::thread::spawn(move || stop_through(old));
+    }
+
+    pub fn after_run() {
+        // A detached cleanup can be cut off as soon as main returns.
+        stop_through(EPOCH.fetch_add(1, Ordering::AcqRel));
+    }
+
+    fn stop_through(old: u64) {
+        let mut slot = SERVICE.lock();
+        if slot.as_ref().is_some_and(|s| s.epoch <= old) && let Some(s) = slot.take() { s.stop(); }
     }
 
     fn random_hex(bytes: usize) -> Option<String> {
@@ -133,8 +140,19 @@ mod client {
 
     struct Cache(PathBuf);
 
+    fn discard_cache(dir: &Path) {
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.file_attributes() & rf_core::attrs::REPARSE_POINT == 0) {
+            return;
+        }
+        // Leave the session lock on disk until the last image has gone, so a crash can be recovered.
+        if let Err(e) = fs::remove_dir_all(dir.join("assets")) && e.kind() != std::io::ErrorKind::NotFound {
+            return;
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     impl Drop for Cache {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) { discard_cache(&self.0); }
     }
 
     fn new_cache(root: &Path, session: &str) -> Option<Cache> {
@@ -149,7 +167,7 @@ mod client {
             if let Ok(lock) = File::options().read(true).write(true).open(path.join(".gridthumb.lock"))
                 && lock.try_lock().is_ok()
             {
-                let _ = fs::remove_dir_all(path);
+                discard_cache(&path);
             }
         }
         let dir = root.join(session);
@@ -178,6 +196,7 @@ mod client {
             self.process.lock().take();
             // Windows won't replace the bundled executables until the decoder has exited.
             if let Some(decoder) = &self.decoder { drop(decoder.lock()); }
+            discard_cache(&self.cache.0);
         }
 
         fn running(&self) -> bool {
@@ -562,6 +581,7 @@ mod client {
             assert_eq!(image, load(2));
             s.stop();
             assert!(!s.running());
+            assert!(!s.cache.0.exists(), "cleanup must finish before the last session reference is dropped");
         }
 
         #[test]
@@ -622,6 +642,8 @@ mod client {
                 if seq < 3 { assert_eq!(events, ["jpeg", "animation"]); }
                 else { assert_eq!(events, ["animation"]); }
             }
+            session.stop();
+            assert!(!session.cache.0.exists());
         }
     }
 }
