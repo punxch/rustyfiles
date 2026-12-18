@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import os
 
 typealias GridInterim = @MainActor (CGImage) throws -> Void
 
@@ -168,12 +169,12 @@ private final class GridSession: @unchecked Sendable {
     static func start(_ program: URL) async throws -> GridSession {
         let secret = randomHex(bytes: 32), session = randomHex(bytes: 16)
         let directory = try cache(for: session)
-        let process = Process(), input = Pipe(), output = Pipe()
+        let process = Process(), input = Pipe(), output = Pipe(), diagnostics = Pipe()
         process.executableURL = program
         process.arguments = ["serve", "--transport", "http"]
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        process.standardError = diagnostics
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         do {
             var body = try JSONSerialization.data(withJSONObject: [
@@ -184,6 +185,15 @@ private final class GridSession: @unchecked Sendable {
             guard body.count <= 4096 else { throw GridFailure.invalidResponse }
             try input.fileHandleForWriting.write(contentsOf: body)
             try process.run()
+            DispatchQueue.global(qos: .utility).async { [reader = diagnostics.fileHandleForReading] in
+                var bytes = 0
+                while let n = autoreleasepool(invoking: { try? reader.read(upToCount: 8192)?.count }), n > 0 {
+                    bytes += n
+                }
+                if bytes > 0 {
+                    Logger(subsystem: "rustyfiles", category: "gridthumb").debug("Gridthumb wrote \(bytes) diagnostic bytes")
+                }
+            }
             let hello = try readHello(output.fileHandleForReading, deadline: deadline)
             let service = try GridSession(process: process, input: input.fileHandleForWriting,
                 endpoint: hello.endpoint(for: session), token: secret, directory: directory)

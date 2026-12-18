@@ -243,7 +243,13 @@ mod client {
             let cache = new_cache(root, &session)?;
             let init = json!({"protocolMajor":1, "session":session, "token":token, "cacheDir":cache.0});
             let mut process = Process(cmd.args(["serve", "--transport", "http"])
-                .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?);
+                .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?);
+            let mut diagnostics = process.0.stderr.take()?;
+            std::thread::Builder::new().spawn(move || {
+                if let Ok(bytes) = std::io::copy(&mut diagnostics, &mut std::io::sink()) && bytes > 0 {
+                    log::debug!("Gridthumb wrote {bytes} diagnostic bytes");
+                }
+            }).ok()?;
             let out = process.0.stdout.take()?;
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -646,12 +652,12 @@ mod client {
             fs::create_dir(&root.0).unwrap();
             let video = root.0.join("test.mp4");
             fs::write(&video, b"fixture").unwrap();
-            for case in ["normal", "bad-version", "exit", "error", "oversize", "redirect", "traversal", "slow"] {
+            for case in ["normal", "diagnostics", "bad-version", "exit", "error", "oversize", "redirect", "traversal", "slow"] {
                 let mut cmd = Command::new("node");
                 cmd.arg(&mock).env("GRID_MOCK_CASE", case);
                 let session = Session::start(&mut cmd, &root.0, epoch());
                 let result = session.and_then(|s| still(&s, &selection(&video, 1, &AtomicBool::new(false))));
-                assert_eq!(result.map(|i| i.dimensions()), (case == "normal").then_some((w,h)), "{case}");
+                assert_eq!(result.map(|i| i.dimensions()), matches!(case, "normal" | "diagnostics").then_some((w,h)), "{case}");
             }
         }
 

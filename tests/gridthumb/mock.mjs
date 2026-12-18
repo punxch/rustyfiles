@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 import {createServer} from 'node:http'
 import {createInterface} from 'node:readline'
-import {readFileSync, mkdirSync, writeFileSync} from 'node:fs'
+import {fstatSync, readFileSync, mkdirSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 
 const scenario = process.env.GRID_MOCK_CASE ?? 'normal'
 if (scenario === 'exit') process.exit(1)
 const input = createInterface({input: process.stdin})
 input.once('close', () => process.exit())
-input.once('line', line => {
+input.once('line', async line => {
   const {token, session, cacheDir} = JSON.parse(line)
+  if (scenario === 'diagnostics') {
+    if (fstatSync(2).isCharacterDevice()) process.exit(2)
+    await new Promise(resolve => process.stderr.write(Buffer.alloc(256 * 1024, 120), resolve))
+  }
   const image = readFileSync(process.env.GRID_MOCK_IMAGE)
   let p = 2
   while (p+9 < image.length && image[p] === 255) {

@@ -347,7 +347,7 @@ final class GridPreviewTests: XCTestCase {
             }
             switch result {
             case .still(let image):
-                XCTAssertTrue(["normal", "reorder", "broken-hit"].contains(scenario))
+                XCTAssertTrue(["normal", "diagnostics", "reorder", "broken-hit"].contains(scenario))
                 XCTAssertGreaterThan(image.width, 0)
             case .animation(let animation):
                 XCTAssertTrue(["normal", "progressive", "direct-hit"].contains(scenario))
