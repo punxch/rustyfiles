@@ -1297,6 +1297,8 @@ pub struct Settings {
     pub preview_autoplay_video: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gridthumb_preview: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gridthumb_animated: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
     pub renderer: RendererPref,
     pub restore_session: bool,
@@ -2705,6 +2707,7 @@ impl Default for Settings {
             preview_details: true,
             preview_autoplay_video: false,
             gridthumb_preview: false,
+            gridthumb_animated: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,
             type_to_filter: false,

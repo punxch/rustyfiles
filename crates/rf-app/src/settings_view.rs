@@ -4270,6 +4270,16 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Gridthumb eklentisi yüklüyse yerel videodan dokuz kareyi 3 × 3 düzende gösterir.")),
         sw("gridthumb-preview", p, s.gridthumb_preview, |s, v| s.gridthumb_preview = v),
     )));
+    #[cfg(windows)]
+    if s.gridthumb_preview {
+        v.push((ag(AppearanceGroup::Preview), card(
+            p,
+            L::Play,
+            t!("Gridthumb önizlemelerini hareketlendir"),
+            Some(t!("Etkin pencerede dokuz kısa video kesitini sessizce döngüde oynatır.")),
+            sw("gridthumb-animated", p, s.gridthumb_animated, |s, v| s.gridthumb_animated = v),
+        )));
+    }
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Play,

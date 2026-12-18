@@ -2806,14 +2806,15 @@ impl Workspace {
             if window.is_window_active() {
                 rf_win::dnd::sweep_drag_images();
             }
-            if crate::settings::windows_file_explorer_theme() {
+            let settings = cx.global::<crate::settings::Settings>();
+            if crate::settings::windows_file_explorer_theme() || (settings.gridthumb_preview && settings.gridthumb_animated) {
                 cx.notify();
             }
         })
         .detach();
         cx.observe_window_visibility(window, |this: &mut Self, visibility, _, cx| {
             if !visibility.is_visible() {
-                this.preview.update(cx, |pv, cx| pv.set_grid_source(None, cx));
+                this.preview.update(cx, |pv, cx| pv.set_grid_source(None, false, cx));
             }
             cx.notify();
         })
@@ -12449,10 +12450,10 @@ impl Render for Workspace {
                     pv.set_target(target, cx);
                 }
                 pv.set_pair(pair, cx);
-                pv.set_grid_source(source, cx);
+                pv.set_grid_source(source, window.is_window_active(), cx);
             });
         } else {
-            self.preview.update(cx, |pv, cx| pv.set_grid_source(None, cx));
+            self.preview.update(cx, |pv, cx| pv.set_grid_source(None, false, cx));
         }
         let preview = if pane_shown && !preview_bottom {
             if floating_preview {

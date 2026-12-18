@@ -181,7 +181,7 @@ const FIELD_NAMES: &[&str] = &[
     "toolbar_order", "toolbar_right_order", "toolbar_look", "toolbar_icon_size", 
     "toolbar_windows_icons", "sidebar_windows_icons", "toolbar_accent_icons", "menu_windows_icons", 
     "toolbar_commands", "preview_width", "preview_position", "props_size", "app_icon", 
-    "preview_height", "preview_picture_height", "preview_details", "gridthumb_preview", "renderer", "restore_session", "session_tabs",
+    "preview_height", "preview_picture_height", "preview_details", "gridthumb_preview", "gridthumb_animated", "renderer", "restore_session", "session_tabs",
     "session_active", "session_panes", "session_tab_marks", "saved_sessions", "pinned", 
     "folder_aliases", "hidden_drives", "hidden_places", "accent_color", "open_rules", 
     "open_packaged_alone", "run_in_background", "show_perf_info", "notify_long_ops", 
@@ -283,7 +283,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::FilesCopy, &["copy_disk_kinds", "copy_queue_one", "copy_speed_limit", "copy_verify", "fast_file_ops", "plain_drag", "spring_folders", "wsl_drop_zone"]),
     (Sub::FilesArchives, &["archive_remember_passwords", "archives_open_in", "browse_archives", "convert_defaults", "extract_taken", "open_after_extract", "quick_compress", "quick_extract"]),
     (Sub::FilesSizes, &["calculate_folder_sizes", "duplicates_min_mb", "folder_size_on_disk", "folder_sizes_everything", "folder_sizes_on_network"]),
-    (Sub::FilesPreview, &["gridthumb_preview", "preview_details", "preview_folder_size_on_request", "preview_height", "preview_open", "preview_picture_height", "preview_position", "preview_width"]),
+    (Sub::FilesPreview, &["gridthumb_preview", "gridthumb_animated", "preview_details", "preview_folder_size_on_request", "preview_height", "preview_open", "preview_picture_height", "preview_position", "preview_width"]),
     (Sub::Tags, &[]),
     (Sub::Aliases, &["folder_aliases"]),
     (Sub::FileTypes, &["open_packaged_alone", "open_rules"]),
@@ -344,13 +344,17 @@ mod tests {
     fn gridthumb_requires_opt_in_and_resets_with_the_preview_page() {
         let mut s: Settings = toml::from_str("preview_autoplay_video = true").unwrap();
         assert!(!s.gridthumb_preview);
-        assert!(!toml::to_string(&s).unwrap().contains("gridthumb_preview"));
+        assert!(!s.gridthumb_animated);
+        assert!(!toml::to_string(&s).unwrap().contains("gridthumb_"));
         s.gridthumb_preview = true;
+        s.gridthumb_animated = true;
         let mut restored: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert!(restored.gridthumb_preview);
+        assert!(restored.gridthumb_animated);
         assert!(restored.preview_autoplay_video);
         reset_fields(&mut restored, Sub::FilesPreview);
         assert!(!restored.gridthumb_preview);
+        assert!(!restored.gridthumb_animated);
     }
 
     /// A reset puts a page's fields back and leaves the rest: a field of another page, and the language, stay.

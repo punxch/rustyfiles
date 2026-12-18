@@ -1024,7 +1024,14 @@ mod tests {
         corrupt.files.get_mut(super::arch()).unwrap().sha256 = "0".repeat(64);
         let install = |info| super::install(info, &|_, _| {}, &|| false);
         let pane = grid::new_pane();
-        let preview = |seq| grid::load(&video, pane, seq, &AtomicBool::new(false)).map(|img| img.height());
+        let preview = |seq| {
+            let mut height = None;
+            grid::load(&video, pane, seq, &AtomicBool::new(false), false, |output| {
+                if let grid::Output::Still(image) = output { height = Some(image.height()); }
+                false
+            });
+            height
+        };
         assert_eq!(preview(1), None);
         assert!(install(&corrupt).unwrap_err().contains("SHA-256"));
         assert!(super::program(ID).is_none());

@@ -3,6 +3,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const ID: &str = "gridthumb";
 
+pub enum Output {
+    Still(image::RgbaImage),
+    Animation { frames: Vec<image::RgbaImage>, frame_time: std::time::Duration },
+    SourceChanged,
+}
+
+#[cfg(windows)]
+#[path = "preview_sequence.rs"]
+mod sequence;
+
 pub fn new_pane() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -26,7 +36,7 @@ pub fn epoch() -> u64 { 0 }
 #[cfg(not(windows))]
 pub fn shutdown() {}
 #[cfg(not(windows))]
-pub fn load(_: &Path, _: u64, _: u64, _: &AtomicBool) -> Option<image::RgbaImage> { None }
+pub fn load(_: &Path, _: u64, _: u64, _: &AtomicBool, _: bool, _: impl FnMut(Output) -> bool) {}
 
 #[cfg(windows)]
 mod client {
@@ -47,6 +57,8 @@ mod client {
 
     const MAX_BODY: u64 = 65536;
     const MAX_IMAGE: u64 = 16 * 1024 * 1024;
+    const AVIF: &str = "image/avif-sequence";
+    const JPEG: &str = "image/jpeg";
     const START: Duration = Duration::from_secs(3);
     const WAIT: Duration = Duration::from_millis(250);
     static SERVICE: Mutex<Option<Arc<Session>>> = Mutex::new(None);
@@ -77,7 +89,15 @@ mod client {
         Some(buf.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    fn local(path: &Path) -> Option<(u64, SystemTime, u32, u32, u32)> {
+    #[derive(Clone, PartialEq)]
+    struct Version {
+        length: u64,
+        modified: SystemTime,
+        volume: u32,
+        index: u64,
+    }
+
+    fn local(path: &Path) -> Option<Version> {
         use rf_core::attrs::{OFFLINE, RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN, REPARSE_POINT};
         if !candidate(path) || rf_win::localized::is_network(path) { return None; }
         for p in path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev() {
@@ -90,7 +110,10 @@ mod client {
         let file = File::open(path).ok()?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()?; }
-        Some((m.len(), m.modified().ok()?, info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        Some(Version {
+            length: m.len(), modified: m.modified().ok()?, volume: info.dwVolumeSerialNumber,
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
     }
 
     struct Process(Child);
@@ -140,10 +163,22 @@ mod client {
         cache: Cache,
         endpoint: String,
         auth: String,
+        decoder: Option<Mutex<sequence::Decoder>>,
+        posters: Mutex<std::collections::VecDeque<Poster>>,
+    }
+
+    struct Poster {
+        path: PathBuf,
+        version: Version,
+        jpeg: Arc<[u8]>,
     }
 
     impl Session {
-        fn stop(&self) { self.process.lock().take(); }
+        fn stop(&self) {
+            self.process.lock().take();
+            // Windows won't replace the bundled executables until the decoder has exited.
+            if let Some(decoder) = &self.decoder { drop(decoder.lock()); }
+        }
 
         fn running(&self) -> bool {
             self.process.lock().as_mut().is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
@@ -172,13 +207,20 @@ mod client {
             if hello["session"] != session || hello["protocolMajor"] != 1 { return None; }
             let port = u16::try_from(hello["port"].as_u64()?).ok()?;
             if port == 0 { return None; }
-            let client = Self {
+            let mut client = Self {
                 epoch, process: Mutex::new(Some(process)), cache,
+                decoder: None,
+                posters: Mutex::default(),
                 endpoint: format!("http://127.0.0.1:{port}/rpc"), auth: format!("Bearer {token}"),
             };
             let caps = client.call("capabilities", json!({"protocolMajor":1}), end)?;
-            (caps["protocolMajor"] == 1 && !caps["version"].as_str()?.is_empty()
-                && caps["formats"].as_array()?.iter().any(|f| f == "image/jpeg")).then_some(client)
+            let formats = caps["formats"].as_array()?;
+            if caps["protocolMajor"] != 1 || caps["version"].as_str()?.is_empty()
+                || !formats.iter().any(|f| f == JPEG) { return None; }
+            if formats.iter().any(|f| f == AVIF) {
+                client.decoder = sequence::Decoder::bundled(Path::new(cmd.get_program())).map(Mutex::new);
+            }
+            Some(client)
         }
 
         fn call(&self, method: &str, params: Value, end: Instant) -> Option<Value> {
@@ -200,34 +242,129 @@ mod client {
             reply.get("result").cloned()
         }
 
-        fn preview(&self, path: &Path, pane: u64, seq: u64, cancelled: &AtomicBool, end: Instant) -> Option<image::RgbaImage> {
-            let ticket = random_hex(16)?;
-            let mut params = json!({"pane":pane.to_string(), "seq":seq, "ticket":ticket});
-            let cancel = params.clone();
-            params["path"] = json!(path.to_str()?);
-            params["mode"] = json!("static");
-            params["formats"] = json!(["image/jpeg"]);
-            crate::preview_trace::grid(pane, seq, "submit");
-            let result = (|| {
-                if self.call("preview.submit", params, end)?["accepted"] != true { return None; }
-                let mut after = 0;
-                while !cancelled.load(Ordering::Acquire) && epoch() == self.epoch && Instant::now() < end {
-                    let wait = json!({"ticket":ticket, "after":after, "waitMs":WAIT.as_millis()});
-                    let state = self.call("preview.wait", wait, end)?;
-                    if cancelled.load(Ordering::Acquire) { return None; }
-                    match status(&state, &ticket, seq, after)? {
-                        Status::Pending(rev) => after = rev,
-                        Status::Ready(artifact) => {
-                            if state["cacheHit"] == true { crate::preview_trace::grid(pane, seq, "cache_hit"); }
-                            return artifact.decode(&self.cache.0);
+        fn shared(request: &Request) -> Option<Arc<Self>> {
+            let mut slot = SERVICE.try_lock_until(request.end)?;
+            if !request.active(request.end) { return None; }
+            if !slot.as_ref().is_some_and(|s| s.epoch == request.epoch && s.running()) {
+                if let Some(old) = slot.take() { old.stop(); }
+                let exe = crate::addons::program(ID)?;
+                if exe.file_name()? != "gridthumb.exe" { return None; }
+                let dir = crate::settings::local_data_dir()?.join("gridthumb");
+                *slot = Some(Arc::new(Self::start(&mut Command::new(exe), &dir, request.epoch)?));
+            }
+            slot.clone()
+        }
+
+        fn preview(&self, request: &Request, animated: bool, send: &mut impl FnMut(Output) -> bool) -> Option<()> {
+            let mut animate = animated && self.decoder.is_some();
+            for retry in 0..=1 {
+                let seq = request.seq.checked_mul(2)?.checked_add(retry)?;
+                let ticket = random_hex(16)?;
+                let mut params = json!({"pane":request.pane.to_string(), "seq":seq, "ticket":ticket});
+                let cancel = params.clone();
+                params["path"] = json!(request.path.to_str()?);
+                params["mode"] = if animate { json!("auto") } else { json!("static") };
+                params["formats"] = if animate { json!([JPEG, AVIF]) } else { json!([JPEG]) };
+                if !request.active(request.end) || !self.running() { return None; }
+                request.trace("submit");
+                let result = (|| {
+                    if self.call("preview.submit", params, request.end)?["accepted"] != true { return None; }
+                    let mut end = request.end;
+                    let mut after = 0;
+                    let mut shown = false;
+                    while request.active(end) {
+                        let wait = json!({"ticket":ticket, "after":after, "waitMs":WAIT.as_millis()});
+                        let state = self.call("preview.wait", wait, end)?;
+                        if !request.active(end) { return None; }
+                        let status = status(&state, &ticket, seq, after, animate)?;
+                        after = state["rev"].as_u64()?;
+                        let hit = state["cacheHit"] == true;
+                        match status {
+                            Status::Pending => continue,
+                            Status::SourceChanged => {
+                                send(Output::SourceChanged);
+                                return Some(Stage::Done);
+                            }
+                            Status::Still(artifact, final_image) if !shown => {
+                                if hit { request.trace("cache_hit"); }
+                                let bytes = artifact.bytes(&self.cache.0)?;
+                                let image = artifact.decode_jpeg(&bytes)?;
+                                if !request.current(end) || !self.running() { return None; }
+                                if animate && bytes.len() <= 256 * 1024 {
+                                    let mut posters = self.posters.lock();
+                                    posters.retain(|p| p.path != request.path);
+                                    posters.truncate(63);
+                                    posters.push_front(Poster {
+                                        path: request.path.to_owned(), version: request.version.clone(), jpeg: bytes.into(),
+                                    });
+                                }
+                                if !send(Output::Still(image)) || final_image { return Some(Stage::Done); }
+                                shown = true;
+                                end = Instant::now() + Duration::from_secs(12);
+                            }
+                            Status::Animation(artifact) => {
+                                request.trace(if hit { "animation_hit" } else { "animation_ready" });
+                                if hit && !shown {
+                                    let cached = self.posters.lock().iter()
+                                        .find(|p| p.path == request.path && p.version == request.version)
+                                        .map(|p| p.jpeg.clone());
+                                    if let Some(image) = cached.and_then(|bytes| artifact.decode_jpeg(&bytes)) {
+                                        if !request.current(end) || !self.running() || !send(Output::Still(image)) { return None; }
+                                        request.trace("poster_hit");
+                                        shown = true;
+                                        end = Instant::now() + Duration::from_secs(12);
+                                    }
+                                }
+                                let decoded = artifact.bytes(&self.cache.0).and_then(|bytes| {
+                                    let decoder = self.decoder.as_ref()?.try_lock_until(end)?;
+                                    decoder.decode(&bytes, artifact.width, artifact.height, || request.active(end))
+                                });
+                                if !request.current(end) || !self.running() { return None; }
+                                if let Some(image) = decoded {
+                                    send(image);
+                                } else {
+                                    request.trace("animation_decode_failed");
+                                    if !shown { return Some(Stage::RetryStatic); }
+                                }
+                                return Some(Stage::Done);
+                            }
+                            _ => return None,
                         }
                     }
+                    None
+                })();
+                let _ = self.call("preview.cancel", cancel, Instant::now() + WAIT);
+                match result? {
+                    Stage::Done => return Some(()),
+                    Stage::RetryStatic => animate = false,
                 }
-                None
-            })();
-            let _ = self.call("preview.cancel", cancel, Instant::now() + WAIT);
-            result
+            }
+            None
         }
+    }
+
+    enum Stage { Done, RetryStatic }
+
+    struct Request<'a> {
+        path: &'a Path,
+        pane: u64,
+        seq: u64,
+        epoch: u64,
+        version: Version,
+        cancelled: &'a AtomicBool,
+        end: Instant,
+    }
+
+    impl Request<'_> {
+        fn active(&self, end: Instant) -> bool {
+            !self.cancelled.load(Ordering::Acquire) && epoch() == self.epoch && Instant::now() < end
+        }
+
+        fn current(&self, end: Instant) -> bool {
+            local(self.path).is_some_and(|v| v == self.version) && self.active(end)
+        }
+
+        fn trace(&self, event: &'static str) { crate::preview_trace::grid(self.pane, self.seq, event); }
     }
 
     #[derive(Deserialize)]
@@ -239,30 +376,43 @@ mod client {
         height: u32,
     }
 
-    enum Status { Pending(u64), Ready(Artifact) }
 
-    fn status(v: &Value, ticket: &str, seq: u64, after: u64) -> Option<Status> {
+    enum Status {
+        Pending,
+        SourceChanged,
+        Still(Artifact, bool),
+        Animation(Artifact),
+    }
+
+    fn status(v: &Value, ticket: &str, seq: u64, after: u64, animated: bool) -> Option<Status> {
         if v["ticket"] != ticket || v["seq"].as_u64()? != seq || seq > (1 << 53) - 1 { return None; }
         let rev = v["rev"].as_u64()?;
         if rev < after || rev > (1 << 53) - 1 { return None; }
+        let done = v["final"].as_bool()?;
         match v["state"].as_str()? {
-            "queued" | "running" if v["final"] == false && v["artifact"].is_null() => Some(Status::Pending(rev)),
-            "ready" if rev > after && v["final"] == true => {
+            "failed" if done && rev > after && v["reason"] == "source_changed" => Some(Status::SourceChanged),
+            "queued" | "running" if !done && v["artifact"].is_null() => Some(Status::Pending),
+            "ready" if animated && !done && rev == after && rev > 0 => Some(Status::Pending),
+            "ready" if rev > after => {
                 let a: Artifact = serde_json::from_value(v["artifact"].clone()).ok()?;
-                if a.format != "image/jpeg" || !(1..=8192).contains(&a.width) || !(1..=8192).contains(&a.height)
+                if !(1..=8192).contains(&a.width) || !(1..=8192).contains(&a.height)
                     || u64::from(a.width) * u64::from(a.height) > MAX_IMAGE
-                    || !a.relative_path.starts_with("assets/") || !a.relative_path.ends_with(".jpg")
+                    || !a.relative_path.starts_with("assets/")
                     || a.relative_path.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.ends_with('.')
                         || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)))
                 { return None; }
-                Some(Status::Ready(a))
+                match a.format.as_str() {
+                    JPEG if (done || animated) && a.relative_path.ends_with(".jpg") => Some(Status::Still(a, done)),
+                    AVIF if done && animated && a.relative_path.ends_with(".avif") => Some(Status::Animation(a)),
+                    _ => None,
+                }
             }
             _ => None,
         }
     }
 
     impl Artifact {
-        fn decode(&self, dir: &Path) -> Option<image::RgbaImage> {
+        fn bytes(&self, dir: &Path) -> Option<Vec<u8>> {
             let mut path = dir.to_path_buf();
             for component in self.relative_path.split('/') {
                 path.push(component);
@@ -284,44 +434,71 @@ mod client {
             if !metadata.is_file() || metadata.len() > MAX_IMAGE { return None; }
             let mut bytes = Vec::new();
             file.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() as u64 != metadata.len() || !bytes.ends_with(&[0xff, 0xd9]) { return None; }
+            (bytes.len() as u64 == metadata.len()).then_some(bytes)
+        }
+
+        fn decode_jpeg(&self, bytes: &[u8]) -> Option<image::RgbaImage> {
+            if !bytes.ends_with(&[0xff, 0xd9]) { return None; }
             let jpeg = image::ImageFormat::Jpeg;
-            if image::ImageReader::with_format(Cursor::new(&bytes), jpeg).into_dimensions().ok()? != (self.width, self.height) {
+            if image::ImageReader::with_format(Cursor::new(bytes), jpeg).into_dimensions().ok()? != (self.width, self.height) {
                 return None;
             }
-            Some(image::load_from_memory_with_format(&bytes, jpeg).ok()?.into_rgba8())
+            Some(image::load_from_memory_with_format(bytes, jpeg).ok()?.into_rgba8())
         }
     }
 
-    pub fn load(path: &Path, pane: u64, seq: u64, cancelled: &AtomicBool) -> Option<image::RgbaImage> {
+
+    pub fn load(path: &Path, pane: u64, seq: u64, cancelled: &AtomicBool, animated: bool, mut send: impl FnMut(Output) -> bool) {
         let end = Instant::now() + Duration::from_millis(7900);
-        let version = local(path)?;
-        let generation = epoch();
+        let Some(version) = local(path) else { return };
+        let request = Request { path, pane, seq, epoch: epoch(), version, cancelled, end };
         for _ in 0..2 {
-            let session = {
-                let mut slot = SERVICE.try_lock_until(end)?;
-                if generation != epoch() || cancelled.load(Ordering::Acquire) || Instant::now() >= end { return None; }
-                if !slot.as_ref().is_some_and(|s| s.epoch == generation && s.running()) {
-                    if let Some(old) = slot.take() { old.stop(); }
-                    let exe = crate::addons::program(ID)?;
-                    if exe.file_name()? != "gridthumb.exe" { return None; }
-                    let dir = crate::settings::local_data_dir()?.join("gridthumb");
-                    *slot = Some(Arc::new(Session::start(&mut Command::new(exe), &dir, generation)?));
-                }
-                slot.clone()?
-            };
-            let image = session.preview(path, pane, seq, cancelled, end);
-            if generation != epoch() || cancelled.load(Ordering::Acquire) || Instant::now() >= end || local(path)? != version {
-                return None;
+            let Some(session) = Session::shared(&request) else { return };
+            let mut sent = false;
+            let result = session.preview(&request, animated, &mut |image| {
+                sent = true;
+                send(image)
+            });
+            if result.is_none() && sent && !cancelled.load(Ordering::Acquire) && epoch() == request.epoch
+                && local(path).as_ref() != Some(&request.version)
+            {
+                send(Output::SourceChanged);
             }
-            if session.running() { return image; }
+            if sent || session.running() || !request.current(end) { break; }
         }
-        None
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn selection<'a>(path: &'a Path, seq: u64, cancelled: &'a AtomicBool) -> Request<'a> {
+            Request { path, pane: 1, seq, epoch: epoch(), version: local(path).unwrap(), cancelled,
+                end: Instant::now() + Duration::from_secs(8) }
+        }
+
+        fn still(session: &Session, request: &Request) -> Option<image::RgbaImage> {
+            let mut result = None;
+            session.preview(request, false, &mut |output| {
+                if let Output::Still(image) = output { result = Some(image); }
+                false
+            })?;
+            result
+        }
+
+        #[test]
+        fn gridthumb_progressive_replies_require_negotiation_and_new_revisions() {
+            let v: Value = serde_json::from_str(include_str!("../../../tests/gridthumb/v1.json")).unwrap();
+            let first = &v["staticStage"]["result"];
+            let last = &v["animationStage"]["result"];
+            assert!(status(first, "t-43", 43, 0, false).is_none());
+            assert!(status(last, "t-43", 43, 2, false).is_none());
+            assert!(matches!(status(first, "t-43", 43, 0, true), Some(Status::Still(_, false))));
+            assert!(matches!(status(first, "t-43", 43, 2, true), Some(Status::Pending)));
+            assert!(matches!(status(last, "t-43", 43, 2, true), Some(Status::Animation(_))));
+            assert!(status(last, "t-43", 43, 3, true).is_none());
+            assert!(status(last, "old", 43, 2, true).is_none());
+        }
 
         #[test]
         fn gridthumb_routes_only_unambiguous_drive_paths() {
@@ -339,8 +516,8 @@ mod client {
         fn gridthumb_v1_rejects_old_or_invalid_artifacts() {
             let v: Value = serde_json::from_str(include_str!("../../../tests/gridthumb/v1.json")).unwrap();
             let ready = &v["ready"]["result"];
-            assert!(matches!(status(ready, "t-42", 42, 1), Some(Status::Ready(_))));
-            assert!(status(ready, "t-42", 42, 2).is_none());
+            assert!(matches!(status(ready, "t-42", 42, 1, false), Some(Status::Still(_, true))));
+            assert!(status(ready, "t-42", 42, 2, false).is_none());
             for patch in v["invalidReady"].as_array().unwrap() {
                 let mut bad = ready.clone();
                 if let Some(artifact) = patch.get("artifact") {
@@ -348,7 +525,7 @@ mod client {
                 } else {
                     bad.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
                 }
-                assert!(status(&bad, "t-42", 42, 1).is_none(), "{patch}");
+                assert!(status(&bad, "t-42", 42, 1, false).is_none(), "{patch}");
             }
         }
 
@@ -359,13 +536,14 @@ mod client {
             let (w, h) = image::image_dimensions(&image).unwrap();
             let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
             let mock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gridthumb/mock.mjs");
+            fs::create_dir(&root.0).unwrap();
+            let video = root.0.join("test.mp4");
+            fs::write(&video, b"fixture").unwrap();
             for case in ["normal", "bad-version", "exit", "error", "oversize", "redirect", "traversal", "slow"] {
                 let mut cmd = Command::new("node");
                 cmd.arg(&mock).env("GRID_MOCK_CASE", case);
                 let session = Session::start(&mut cmd, &root.0, epoch());
-                let result = session.and_then(|s| {
-                    s.preview(Path::new(r"C:\test.mp4"), 1, 1, &AtomicBool::new(false), Instant::now() + Duration::from_secs(2))
-                });
+                let result = session.and_then(|s| still(&s, &selection(&video, 1, &AtomicBool::new(false))));
                 assert_eq!(result.map(|i| i.dimensions()), (case == "normal").then_some((w,h)), "{case}");
             }
         }
@@ -378,12 +556,72 @@ mod client {
             let video = PathBuf::from(std::env::var_os("RF_GRID_TEST_VIDEO").unwrap());
             assert!(local(&video).is_some());
             let s = Session::start(&mut Command::new(program), &root.0, epoch()).unwrap();
-            let load = |seq| s.preview(&video, 1, seq, &AtomicBool::new(false), Instant::now() + Duration::from_secs(8)).unwrap();
+            let load = |seq| still(&s, &selection(&video, seq, &AtomicBool::new(false))).unwrap();
             let image = load(1);
             assert_eq!(image.height(), 480);
             assert_eq!(image, load(2));
             s.stop();
             assert!(!s.running());
+        }
+
+        #[test]
+        #[ignore = "requires Node, a packaged FFmpeg pair, GRID_MOCK_IMAGE and GRID_MOCK_AVIF"]
+        fn gridthumb_motion_failures_keep_or_retry_the_still_once() {
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            fs::create_dir(&root.0).unwrap();
+            let video = root.0.join("test.mp4");
+            fs::write(&video, b"fixture").unwrap();
+            let program = std::env::var_os("RF_GRID_TEST_PROGRAM").unwrap();
+            let mock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gridthumb/mock.mjs");
+            for (case, expected) in [
+                ("normal", "jpeg"), ("progressive", "jpeg+animation"), ("direct-hit", "animation"),
+                ("broken-upgrade", "jpeg"), ("failed-upgrade", "jpeg"), ("broken-hit", "jpeg"),
+                ("source-changed", "jpeg+invalidated"),
+            ] {
+                let mut cmd = Command::new("node");
+                cmd.arg(&mock).env("GRID_MOCK_CASE", case);
+                let mut session = Session::start(&mut cmd, &root.0, epoch()).unwrap();
+                if case != "normal" {
+                    session.decoder = Some(Mutex::new(sequence::Decoder::bundled(Path::new(&program)).unwrap()));
+                }
+                let mut events = Vec::new();
+                let _ = session.preview(&selection(&video, 1, &AtomicBool::new(false)), true, &mut |image| {
+                    events.push(match image {
+                        Output::Still(_) => "jpeg", Output::Animation { .. } => "animation",
+                        Output::SourceChanged => "invalidated",
+                    });
+                    true
+                });
+                assert_eq!(events.join("+"), expected, "{case}");
+            }
+        }
+
+        #[test]
+        #[ignore = "requires a packaged animated service and RF_GRID_TEST_VIDEO"]
+        fn gridthumb_real_upgrade_and_direct_cache_hit() {
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            let program = std::env::var_os("RF_GRID_TEST_PROGRAM").unwrap();
+            let video = PathBuf::from(std::env::var_os("RF_GRID_TEST_VIDEO").unwrap());
+            let session = Session::start(&mut Command::new(program), &root.0, epoch()).unwrap();
+            assert!(session.decoder.is_some());
+            for seq in 1..=3 {
+                if seq == 3 { session.posters.lock().clear(); }
+                let mut events = Vec::new();
+                session.preview(&selection(&video, seq, &AtomicBool::new(false)), true, &mut |output| {
+                    match output {
+                        Output::Still(_) => events.push("jpeg"),
+                        Output::SourceChanged => panic!("unchanged sample was invalidated"),
+                        Output::Animation { frames, .. } => {
+                            assert_eq!(frames.len(), 30);
+                            assert!(frames[0] != frames[1]);
+                            events.push("animation");
+                        }
+                    }
+                    true
+                }).unwrap();
+                if seq < 3 { assert_eq!(events, ["jpeg", "animation"]); }
+                else { assert_eq!(events, ["animation"]); }
+            }
         }
     }
 }

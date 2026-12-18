@@ -685,6 +685,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Önizlemede dosya bilgileri", "File details in the preview"),
     ("Gridthumb ile video önizlemesi", "Preview videos with Gridthumb"),
     ("Gridthumb eklentisi yüklüyse yerel videodan dokuz kareyi 3 × 3 düzende gösterir.", "Shows a 3 × 3 grid of frames from a local video. Requires the Gridthumb add-on."),
+    ("Gridthumb önizlemelerini hareketlendir", "Animate Gridthumb previews"),
+    ("Etkin pencerede dokuz kısa video kesitini sessizce döngüde oynatır.", "Loops nine short video clips without sound in the active window."),
     ("Bu konumu gizle", "Hide this place"),
     ("Sekmelerde ara", "Search tabs"),
     ("Quick jump", "Quick jump"),
