@@ -330,7 +330,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         supportStrip.isHidden = strip == 0
         supportStrip.frame = NSRect(x: sw, y: b.height - strip, width: b.width - sw, height: strip)
         let area = NSRect(x: left, y: top, width: b.width - left - Metrics.cardRightMargin, height: b.height - top - Metrics.bottomSpacer - strip)
-        rightList.card.isHidden = !dual
+        if rightList.card.isHidden == dual {
+            rightList.card.isHidden = !dual
+            rightList.updatePreview()
+        }
         paneDivider.isHidden = !dual
         let paths = dual && AppSettings.dualPanePaths
         leftPath.isHidden = !paths
@@ -391,6 +394,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { FileUndo.shared.manager }
 
     func windowWillClose(_ notification: Notification) {
+        leftList.previewPane.show(nil)
+        rightList.previewPane.show(nil)
         // keep its frame for the next window, and give the name up for it
         window?.saveFrame(usingName: "rustyfiles.window")
         window?.setFrameAutosaveName("")

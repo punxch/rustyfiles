@@ -9,6 +9,14 @@ enum AddonsPage {
     private static var reading = false
     private static var busy: String?
     private static var problem: String?
+    private(set) static var changingGrid = false
+
+    private static func setChangingGrid(_ changing: Bool) {
+        changingGrid = changing
+        if AppSettings.gridPreview {
+            NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "gridPreview"])
+        }
+    }
 
     private static func changed() {
         NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "addons"])
@@ -31,17 +39,45 @@ enum AddonsPage {
     }
 
     private static func install(_ info: Addons.Info) {
+        guard busy == nil else { return }
+        let grid = info.id == "gridthumb"
+        if grid { setChangingGrid(true) }
+        let stopped = grid ? PreviewProviderClient.shared.stop() : nil
         busy = String(localized: "Installing \(info.name)…")
         changed()
         let card = StatusCenter.shared.add(title: String(localized: "Installing \(info.name)"), folder: nil, cancel: nil)
         Task.detached(priority: .userInitiated) {
+            await stopped?.value
             let result = Result { try Addons.install(info) { done, total in DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: done, total: total) } } } }
             await MainActor.run {
+                if grid { setChangingGrid(false) }
                 busy = nil
                 switch result {
                 case .success: card.succeed(); problem = nil
                 case .failure(let e): card.fail(e.localizedDescription); problem = e.localizedDescription
                 }
+                changed()
+            }
+        }
+    }
+
+    private static func remove(_ id: String) {
+        guard busy == nil else { return }
+        guard id == "gridthumb" else {
+            Addons.remove(id)
+            changed()
+            return
+        }
+        busy = String(localized: "Removing Gridthumb…")
+        setChangingGrid(true)
+        changed()
+        let stopped = PreviewProviderClient.shared.stop()
+        Task.detached {
+            await stopped.value
+            Addons.remove(id)
+            await MainActor.run {
+                busy = nil
+                setChangingGrid(false)
                 changed()
             }
         }
@@ -67,10 +103,7 @@ enum AddonsPage {
                 if Addons.newer(info.version, than: have.version) {
                     buttons.append((String(localized: "Update to \(info.version)"), { install(info) }))
                 }
-                buttons.append((String(localized: "Remove"), {
-                    Addons.remove(info.id)
-                    changed()
-                }))
+                buttons.append((String(localized: "Remove"), { remove(info.id) }))
             } else {
                 buttons.append((String(localized: "Install"), { install(info) }))
             }

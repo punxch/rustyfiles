@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PreviewProviderClient.shared.stop()
         saveSession()
         FerryService.shared.stop()
     }

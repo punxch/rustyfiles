@@ -417,10 +417,16 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// The pane shows the focused item: the last one clicked, else the first selected.
     func updatePreview() {
-        guard previewShown, archive == nil, folder != nil else { return previewPane.show(nil) }
+        guard previewShown, !previewPane.isHiddenOrHasHiddenAncestor, archive == nil, folder != nil else { return previewPane.show(nil) }
         let row = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
         guard let row, let p = folder?.childPath(row: UInt32(row)) else { return previewPane.show(nil) }
-        previewPane.show(URL(fileURLWithPath: p))
+        let target = URL(fileURLWithPath: p, isDirectory: false)
+        if AppSettings.gridPreview, !AddonsPage.changingGrid, selectedRows.count == 1, GridSource.supports(target),
+            let item = folder?.item(row: UInt32(row)), !item.isDir, !item.link {
+            previewPane.show(target, item: item)
+        } else {
+            previewPane.show(URL(fileURLWithPath: p))
+        }
     }
 
     private func layoutCard() {
@@ -437,7 +443,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let ph = min(max(b.height * 0.38, 160), b.height - barH - 160)
         let pw = previewShown ? (bottom ? b.width : min(previewWidth, max(card.bounds.width - 320, 0))) : 0
         let paneShown = previewShown && (bottom ? ph >= 120 : pw >= PreviewPane.minWidth) && !pageShown
-        previewPane.isHidden = !paneShown
+        if previewPane.isHidden == paneShown {
+            previewPane.isHidden = !paneShown
+            updatePreview()
+        }
         previewHandle.isHidden = !paneShown || bottom
         previewPane.atBottom = bottom
         if paneShown && !bottom {
@@ -731,6 +740,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// shelf go at once, not at the next layout (issue 439: the preview pane's text and edge
     /// showed through Settings).
     private func hideSidePanes() {
+        previewPane.show(nil)
         [previewPane, previewHandle, shelfPane].forEach { $0.isHidden = true }
         card.needsLayout = true
     }
@@ -899,6 +909,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             applyScrollBars()
         case "previewDetails":
             previewPane.needsLayout = true
+        case "gridPreview":
+            updatePreview()
         case "showCommandBar", "showStatusBar", "previewPosition", "toolbarHidden", "toolbarAdded":
             commandBar.needsLayout = true
             card.needsLayout = true

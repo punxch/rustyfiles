@@ -15,6 +15,7 @@ final class PreviewPane: FlippedView {
     static let defaultWidth: CGFloat = 300
 
     private let visualBox = FlippedView()
+    private let grid = GridPreviewView()
     private var quickLook: QLPreviewView?
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(wrappingLabelWithString: "")
@@ -24,6 +25,7 @@ final class PreviewPane: FlippedView {
     private let scroll = NSScrollView()
     private let content = FlippedView()
     private var shown: URL?
+    private var gridItem: FileItem?
     private var properties: [(String, String)] = []
     private var generation = 0
     /// The file whose playback last stopped part way, and where (seconds): back on it, the
@@ -38,6 +40,8 @@ final class PreviewPane: FlippedView {
         visualBox.layer?.masksToBounds = true
         iconView.imageScaling = .scaleProportionallyUpOrDown
         visualBox.addSubview(iconView)
+        grid.isHidden = true
+        visualBox.addSubview(grid)
         nameLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         nameLabel.maximumNumberOfLines = 4
         nameLabel.isSelectable = true
@@ -91,6 +95,7 @@ final class PreviewPane: FlippedView {
         empty.frame = NSRect(x: 12, y: bounds.height / 2, width: bounds.width - 24, height: 20)
         empty.textColor = p.textSecondary
         layoutContent()
+        grid.frame = visualBox.bounds
     }
 
     /// `p_3 gap_3`: the picture 232 high, the name, then the property rows.
@@ -159,11 +164,15 @@ final class PreviewPane: FlippedView {
     // MARK: what it shows
 
     /// Shows `url` (the focused item), or the empty prompt for nil.
-    func show(_ url: URL?) {
-        guard url != shown || url == nil else { return }
+    func show(_ url: URL?, item: FileItem? = nil, force: Bool = false) {
+        guard force || url != shown || url == nil || gridItem?.modifiedMs != item?.modifiedMs ||
+            gridItem?.size != item?.size || gridItem?.createdMs != item?.createdMs else { return }
         rememberPlace()
+        grid.clear()
+        gridItem = item
         shown = url
         generation += 1
+        let gen = generation
         let none = url == nil
         scroll.isHidden = none
         empty.isHidden = !none
@@ -172,38 +181,64 @@ final class PreviewPane: FlippedView {
             quickLook?.previewItem = nil
             return
         }
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-        let folder = values?.isDirectory == true && values?.isPackage != true
-        nameLabel.stringValue = FileManager.default.displayName(atPath: url.path)
-
-        if folder {
+        let folder: Bool
+        if let item {
+            folder = false
+            nameLabel.stringValue = item.name
+            quickLook?.previewItem = nil
             quickLook?.isHidden = true
-            iconView.isHidden = false
-            iconView.image = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            if quickLook == nil, let q = QLPreviewView(frame: visualBox.bounds, style: .compact) {
-                q.autostarts = false
-                q.shouldCloseWithWindow = false
-                visualBox.addSubview(q)
-                quickLook = q
-            }
-            quickLook?.isHidden = false
             iconView.isHidden = true
-            quickLook?.previewItem = url as NSURL
-            if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
+            grid.show { [weak self] pane in
+                let image = try await PreviewProviderClient.shared.preview(url, pane: pane, seq: gen)
+                guard self?.generation == gen else { throw CancellationError() }
+                return image
+            } fallback: { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.showQuickLook(url)
+            }
+        } else {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            folder = values?.isDirectory == true && values?.isPackage != true
+            nameLabel.stringValue = FileManager.default.displayName(atPath: url.path)
+            if folder {
+                quickLook?.isHidden = true
+                iconView.isHidden = false
+                iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+            } else {
+                showQuickLook(url)
+            }
         }
-        setProperties(Self.quickProperties(url, folder: folder))
+        let backgroundProperties = item != nil
+        setProperties(backgroundProperties ? [] : Self.quickProperties(url, folder: folder, values: Self.quickPropertiesRaw(url)))
         // the slow ones (folder contents, picture size, duration) come when they are known
-        let gen = generation
-        DispatchQueue.global(qos: .userInitiated).async {
-            let more = Self.slowProperties(url, folder: folder)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard gen == self.generation, !more.isEmpty else { return }
-                    self.setProperties(self.properties + more)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if backgroundProperties {
+                let values = Self.quickPropertiesRaw(url)
+                DispatchQueue.main.async {
+                    guard let self, self.generation == gen else { return }
+                    self.setProperties(Self.quickProperties(url, folder: folder, values: values))
                 }
             }
+            let more = Self.slowProperties(url, folder: folder)
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen, !more.isEmpty else { return }
+                self.setProperties(self.properties + more)
+            }
         }
+        needsLayout = true
+    }
+
+    private func showQuickLook(_ url: URL) {
+        if quickLook == nil, let q = QLPreviewView(frame: visualBox.bounds, style: .compact) {
+            q.autostarts = false
+            q.shouldCloseWithWindow = false
+            visualBox.addSubview(q)
+            quickLook = q
+        }
+        quickLook?.isHidden = false
+        iconView.isHidden = true
+        quickLook?.previewItem = url as NSURL
+        if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         needsLayout = true
     }
 
@@ -246,9 +281,7 @@ final class PreviewPane: FlippedView {
 
     /// Forgets what it showed, so the next `show` reads it again (the file changed).
     func reload() {
-        let u = shown
-        shown = nil
-        show(u)
+        show(shown, item: gridItem, force: true)
     }
 
     private func setProperties(_ list: [(String, String)]) {
@@ -303,8 +336,7 @@ final class PreviewPane: FlippedView {
         return lines.joined(separator: "\n")
     }
 
-    private static func quickProperties(_ url: URL, folder: Bool) -> [(String, String)] {
-        let v = quickPropertiesRaw(url)
+    private static func quickProperties(_ url: URL, folder: Bool, values v: URLResourceValues?) -> [(String, String)] {
         var out: [(String, String)] = []
         out.append((String(localized: "Type"), v?.localizedTypeDescription ?? (folder ? String(localized: "Folder") : "")))
         if !folder, let s = v?.fileSize { out.append((String(localized: "Size"), formatSize(bytes: UInt64(s)))) }

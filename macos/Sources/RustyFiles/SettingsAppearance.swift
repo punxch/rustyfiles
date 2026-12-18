@@ -149,6 +149,14 @@ extension AppSettings {
         set { store(newValue, "previewDetails") }
     }
 
+    static var gridPreview: Bool {
+        get { flag("gridPreview", false) }
+        set {
+            store(newValue, "gridPreview")
+            if !newValue { PreviewProviderClient.shared.stop() }
+        }
+    }
+
     // MARK: sidebar and Home sections
 
     enum SidebarSection: String, CaseIterable {
@@ -400,6 +408,10 @@ extension SettingsContent {
             .card(
                 title: String(localized: "File details in the preview pane"), detail: String(localized: "Off: the picture takes the whole pane."), icon: "list",
                 control: .toggle(get: { AppSettings.previewDetails }, set: { AppSettings.previewDetails = $0 })),
+            .card(
+                title: String(localized: "Video contact sheets with Gridthumb"),
+                detail: String(localized: "Install Gridthumb in Add-ons to show nine frames of a local video in the preview pane."),
+                icon: "panel-right", control: .toggle(get: { AppSettings.gridPreview }, set: { AppSettings.gridPreview = $0 })),
             .section(String(localized: "Command bar buttons")),
         ]
         rows += AppSettings.ToolbarButton.allCases.map { b in

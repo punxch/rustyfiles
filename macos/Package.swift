@@ -30,6 +30,7 @@ let package = Package(
                 .linkedLibrary("iconv"),
             ]
         ),
+        .testTarget(name: "GridPreviewTests", dependencies: ["RustyFiles"]),
     ],
     swiftLanguageModes: [.v5]
 )

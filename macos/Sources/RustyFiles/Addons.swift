@@ -104,10 +104,13 @@ enum Addons {
         let walker = fm.enumerator(at: target, includingPropertiesForKeys: nil)
         var program: String?
         while let u = walker?.nextObject() as? URL {
-            if u.lastPathComponent == info.id, fm.isExecutableFile(atPath: u.path) {
+            if u.lastPathComponent == info.id, fm.isExecutableFile(atPath: u.path),
+                (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                 // by path components of the resolved paths: the walker may give /private/var/… for /var/…
                 let base = target.resolvingSymlinksInPath().pathComponents
-                program = u.resolvingSymlinksInPath().pathComponents.dropFirst(base.count).joined(separator: "/")
+                let resolved = u.resolvingSymlinksInPath().pathComponents
+                guard resolved.starts(with: base) else { continue }
+                program = resolved.dropFirst(base.count).joined(separator: "/")
                 break
             }
         }
