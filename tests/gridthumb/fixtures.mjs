@@ -15,6 +15,8 @@ media('sample.mp4', ...input, 'testsrc2=size=1920x1080:rate=30:duration=15',
   '-c:v', 'libx264', '-preset', 'veryfast', '-g', '30', '-c:a', 'aac')
 const source = ['-i', resolve(dir,'sample.mp4')]
 media('中文 预览.mov', ...source, '-c', 'copy')
+media('legacy.avi', ...source, '-an', '-t','5', '-vf','scale=640:360', '-c:v','mpeg4', '-q:v','4')
+media('browser.webm', ...source, '-an', '-t','5', '-vf','scale=640:360', '-c:v','libvpx-vp9', '-deadline','realtime','-cpu-used','6')
 media('portrait.mp4', ...source, '-vf', 'transpose=1,scale=-2:1080', '-preset', 'ultrafast', '-t','4')
 media('short.mp4', ...source, '-t', '0.4', '-c', 'copy')
 media('still.png', ...source, '-frames:v', '1')

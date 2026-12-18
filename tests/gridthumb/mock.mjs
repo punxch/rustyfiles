@@ -20,6 +20,11 @@ input.once('line', line => {
   const folder = join(cacheDir, 'assets', 'abcd')
   mkdirSync(folder, {recursive:true})
   writeFileSync(join(folder,'grid.jpg'), image)
+  const sequence = ['progressive','broken-upgrade','broken-hit','direct-hit','failed-upgrade','source-changed'].includes(scenario)
+  if (sequence) {
+    const avif = scenario.startsWith('broken') ? Buffer.from('truncated') : readFileSync(process.env.GRID_MOCK_AVIF)
+    writeFileSync(join(folder,'grid.avif'), avif)
+  }
   const tickets = new Map()
   const server = createServer(async (req,res) => {
     if (req.headers.authorization !== 'Bearer '+token || req.url !== '/rpc' || req.method !== 'POST') {
@@ -36,18 +41,33 @@ input.once('line', line => {
     if (scenario === 'redirect') return res.writeHead(307, {Location:'/never'}).end()
     if (scenario === 'oversize') return send({padding:'x'.repeat(65536)})
     switch (method) {
-      case 'capabilities': return send({protocolMajor:1,version:'mock',formats:['image/jpeg']})
+      case 'capabilities': return send({protocolMajor:1,version:'mock',
+        formats:sequence ? ['image/jpeg','image/avif-sequence'] : ['image/jpeg']})
       case 'preview.submit':
-        tickets.set(params.ticket, {seq:params.seq, order:tickets.size})
+        if (scenario === 'broken-hit' && tickets.size > 0) {
+          if (tickets.has(params.ticket) || params.seq <= tickets.values().next().value.seq ||
+              params.mode !== 'static' || tickets.size !== 1) return send({accepted:false})
+        }
+        tickets.set(params.ticket, {seq:params.seq, order:tickets.size,
+          animate:sequence && params.mode === 'auto' && params.formats.includes('image/avif-sequence')})
         return send({accepted:true})
       case 'preview.cancel':
         return send({cancelled:true})
       case 'preview.wait': {
         const {ticket} = params
-        const {seq,order} = tickets.get(ticket)
+        const {seq,order,animate} = tickets.get(ticket)
         const delay = scenario === 'slow' ? 12000 : scenario === 'reorder' ? [650,300,10][order%3] : 0
         const artifact = {relativePath:scenario === 'traversal' ? '../grid.jpg' : 'assets/abcd/grid.jpg',
           format:'image/jpeg', width, height}
+        if (animate) {
+          if (!scenario.endsWith('-hit') && params.after === 0) {
+            return send({ticket,seq,rev:2,state:'ready',final:false,artifact})
+          }
+          if (scenario === 'failed-upgrade') return send({ticket,seq,rev:3,final:true,state:'failed',reason:'decode_failed'})
+          if (scenario === 'source-changed') return send({ticket,seq,rev:3,final:true,state:'failed',reason:'source_changed'})
+          return send({ticket,seq,rev:3,final:true,state:'ready',cacheHit:scenario.endsWith('-hit'),
+            artifact:{...artifact,relativePath:'assets/abcd/grid.avif',format:'image/avif-sequence'}})
+        }
         const result = scenario === 'error' ? {state:'failed',reason:'decode_failed'} : {state:'ready',artifact}
         return setTimeout(()=>send({ticket,seq,rev:1,final:true,...result}),delay)
       }
