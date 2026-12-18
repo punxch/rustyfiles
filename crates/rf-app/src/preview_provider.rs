@@ -155,8 +155,43 @@ mod client {
         fn drop(&mut self) { discard_cache(&self.0); }
     }
 
+    fn private_cache_dir(parent: &Path, session: &str) -> Option<Cache> {
+        use rf_win::wide::wide;
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{CreateDirectoryW, GetVolumeInformationW, GetVolumePathNameW};
+        use windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+        use windows::core::PCWSTR;
+
+        let mut volume = [0u16; 261];
+        let mut flags = 0;
+        unsafe {
+            GetVolumePathNameW(PCWSTR(wide(parent).as_ptr()), &mut volume).ok()?;
+            GetVolumeInformationW(PCWSTR(volume.as_ptr()), None, None, None, Some(&mut flags), None).ok()?;
+        }
+        if flags & FILE_PERSISTENT_ACLS == 0 { return None; }
+        let sid = rf_win::dock::startuser::current_sid()?;
+        let access = wide(format!("D:P(A;OICI;FA;;;{sid})"));
+        let path = parent.join(session);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(access.as_ptr()), SDDL_REVISION_1, &mut sd, None).ok()?;
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let created = CreateDirectoryW(PCWSTR(wide(&path).as_ptr()), Some(&attrs));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            created.ok()?;
+        }
+        Some(Cache(path))
+    }
+
     fn new_cache(root: &Path, session: &str) -> Option<Cache> {
         fs::create_dir_all(root).ok()?;
+        if fs::symlink_metadata(root).ok()?.file_attributes() & rf_core::attrs::REPARSE_POINT != 0 { return None; }
         for entry in fs::read_dir(root).ok()?.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -170,9 +205,7 @@ mod client {
                 discard_cache(&path);
             }
         }
-        let dir = root.join(session);
-        fs::create_dir(&dir).ok()?;
-        Some(Cache(dir))
+        private_cache_dir(root, session)
     }
 
     struct Session {
@@ -517,6 +550,47 @@ mod client {
             assert!(matches!(status(last, "t-43", 43, 2, true), Some(Status::Animation(_))));
             assert!(status(last, "t-43", 43, 3, true).is_none());
             assert!(status(last, "old", 43, 2, true).is_none());
+        }
+
+        #[test]
+        fn gridthumb_cache_is_private_even_under_a_shared_directory() {
+            use windows::Win32::Foundation::{HLOCAL, LocalFree};
+            use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, ConvertSidToStringSidW};
+            use windows::Win32::Security::{ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED};
+            use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+            use windows::core::{PCWSTR, PWSTR};
+
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            let session = new_cache(&root.0, &random_hex(16).unwrap()).unwrap();
+            let assets = session.0.join("assets");
+            fs::create_dir(&assets).unwrap();
+            let file = assets.join("grid.jpg");
+            fs::write(&file, b"private").unwrap();
+            let user = rf_win::dock::startuser::current_sid().unwrap();
+            for path in [&session.0, &assets, &file] {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                let mut acl = std::ptr::null_mut();
+                let name = rf_win::wide::wide(path);
+                unsafe {
+                    GetNamedSecurityInfoW(PCWSTR(name.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                        None, None, Some(&mut acl), None, &mut sd).ok().unwrap();
+                    let (mut control, mut revision) = (0, 0);
+                    GetSecurityDescriptorControl(sd, &mut control, &mut revision).unwrap();
+                    if path == &session.0 { assert_ne!(control & SE_DACL_PROTECTED.0, 0); }
+                    assert!(!acl.is_null());
+                    assert_eq!((*acl).AceCount, 1);
+                    let mut entry = std::ptr::null_mut();
+                    GetAce(acl, 0, &mut entry).unwrap();
+                    let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                    assert_eq!((*ace).Header.AceType as u32, ACCESS_ALLOWED_ACE_TYPE);
+                    let mut text = PWSTR::null();
+                    ConvertSidToStringSidW(PSID(std::ptr::addr_of_mut!((*ace).SidStart).cast()), &mut text).unwrap();
+                    let sid = text.to_string().unwrap();
+                    let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+                    let _ = LocalFree(Some(HLOCAL(sd.0)));
+                    assert!(sid == user);
+                }
+            }
         }
 
         #[test]
