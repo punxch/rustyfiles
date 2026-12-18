@@ -520,6 +520,20 @@ mod client {
         }
 
         #[test]
+        fn gridthumb_rejects_an_offline_video_before_submitting_it() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            fs::create_dir(&root.0).unwrap();
+            let path = root.0.join("offline.mp4");
+            File::options().write(true).create_new(true).attributes(rf_core::attrs::OFFLINE).open(&path).unwrap();
+            assert_ne!(fs::symlink_metadata(&path).unwrap().file_attributes() & rf_core::attrs::OFFLINE, 0);
+            assert!(local(&path).is_none());
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"local").unwrap();
+            assert!(local(&path).is_some());
+        }
+
+        #[test]
         fn gridthumb_routes_only_unambiguous_drive_paths() {
             for ext in ["MP4", "mKv", "MOV", "avi", "webm"] {
                 assert!(candidate(Path::new(&format!(r"C:\中文 目录\film.{ext}"))));
