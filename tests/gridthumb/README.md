@@ -1,5 +1,7 @@
 # Test Gridthumb previews
 
+See the [acceptance record](ACCEPTANCE.md) for the Windows and Mac results, known failures, and deferred checks.
+
 The Windows and macOS clients share [protocol fixtures](v1.json). `invalidReady` contains changes to merge into `ready.result`, including nested artifact fields. Static mode accepts final JPEGs only. Auto mode accepts an interim JPEG followed by a timed AVIF sequence, or a cached sequence directly.
 
 ## Prepare local media
