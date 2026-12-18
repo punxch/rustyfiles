@@ -128,7 +128,16 @@ final class GridPreviewTests: XCTestCase {
         try FileManager.default.removeItem(at: assets)
         try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: false)
         let inside = assets.appendingPathComponent("grid.jpg")
+        try FileManager.default.createSymbolicLink(at: inside, withDestinationURL: file)
+        XCTAssertThrowsError(try item.read(in: dir))
+        try FileManager.default.removeItem(at: inside)
+        try FileManager.default.linkItem(at: file, to: inside)
+        XCTAssertThrowsError(try item.read(in: dir))
+        try FileManager.default.removeItem(at: inside)
         try FileManager.default.copyItem(at: file, to: inside)
+        let alias = outside.appendingPathComponent("session")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: dir)
+        XCTAssertThrowsError(try item.read(in: alias))
         guard case .still(let decoded) = try item.read(in: dir) else { return XCTFail("Expected a JPEG") }
         XCTAssertEqual(decoded.height, 2)
         try Data([0xff, 0xd8]).write(to: inside)
@@ -303,6 +312,20 @@ final class GridPreviewTests: XCTestCase {
     }
 
     @MainActor
+    func testStopImmediatelyAfterPreview() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let program = env["RF_GRID_TEST_PROGRAM"], let video = env["RF_GRID_TEST_VIDEO"],
+              env["GRID_MOCK_CASE"] == nil else { throw XCTSkip("Requires a working preview service.") }
+        let client = PreviewProviderClient { URL(fileURLWithPath: program) }
+        let file = URL(fileURLWithPath: video)
+        let pane = GridPane()
+        for _ in 0..<10 {
+            _ = try await client.preview(file, pane: pane) { _ in }
+            await client.stop().value
+        }
+    }
+
+    @MainActor
     func testService() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let program = env["RF_GRID_TEST_PROGRAM"], let video = env["RF_GRID_TEST_VIDEO"] else {
@@ -312,7 +335,7 @@ final class GridPreviewTests: XCTestCase {
         let file = URL(fileURLWithPath: video)
         let scenario = env["GRID_MOCK_CASE"] ?? "normal"
         if ["progressive", "direct-hit", "broken-hit", "broken-upgrade", "failed-upgrade"].contains(scenario) {
-            XCTAssertTrue(GridRPC.animationEnabled, "Use RF_GRID_ANIMATION_TEST=1 with a debug build")
+            XCTAssertTrue(AppSettings.gridAnimation, "Use RF_GRID_ANIMATION_TEST=1 with a debug build")
         }
         var stillCount = 0
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: program))

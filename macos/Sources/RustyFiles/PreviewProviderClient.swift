@@ -33,6 +33,8 @@ final class PreviewProviderClient {
 
     init(locate: @escaping @Sendable () -> URL?) { self.locate = locate }
 
+    var hasSession: Bool { launch != nil || stopping != nil }
+
     @discardableResult
     func stop() -> Task<Void, Never> {
         epoch += 1
@@ -81,9 +83,10 @@ final class PreviewProviderClient {
             let current = epoch
             var canReconnect = attempt == 0
             do {
-                let image = try await pane.load(session.mode) { request in
+                let mode: GridRPC.Mode = AppSettings.gridAnimation ? session.mode : .still
+                let image = try await pane.load(mode) { request in
                     guard current == self.epoch else { throw CancellationError() }
-                    if request.mode != session.mode { canReconnect = false }
+                    if request.mode != mode { canReconnect = false }
                     return try await session.preview(url, source: source, request: request) { image in
                         try Task.checkCancellation()
                         guard current == self.epoch, session.running else { throw GridFailure.unavailable }
@@ -152,7 +155,7 @@ private final class GridSession: @unchecked Sendable {
             let old = root.appendingPathComponent(name, isDirectory: true)
             guard let changed = try? old.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                 changed.timeIntervalSinceNow < -60 else { continue }
-            let fd = open(old.appendingPathComponent(".gridthumb.lock").path, O_RDWR | O_CLOEXEC | O_NOFOLLOW_ANY)
+            let fd = GridRPC.openFile(".gridthumb.lock", in: old, flags: O_RDWR)
             guard fd >= 0 else { continue }
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { try? fm.removeItem(at: old) }
             Darwin.close(fd)
@@ -172,7 +175,6 @@ private final class GridSession: @unchecked Sendable {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         let deadline = ProcessInfo.processInfo.systemUptime + 3
-        var connection: GridSession?
         do {
             var body = try JSONSerialization.data(withJSONObject: [
                 "token": secret, "session": session, "cacheDir": directory.path, "protocolMajor": 1
@@ -185,16 +187,14 @@ private final class GridSession: @unchecked Sendable {
             let hello = try readHello(output.fileHandleForReading, deadline: deadline)
             let service = try GridSession(process: process, input: input.fileHandleForWriting,
                 endpoint: hello.endpoint(for: session), token: secret, directory: directory)
-            connection = service
             try Task.checkCancellation()
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw GridFailure.timeout }
             let caps: GridRPC.Capabilities = try await service.call("capabilities", ["protocolMajor": 1], timeout: remaining)
-            service.mode = try caps.check()
+            service.mode = try caps.check(allowAnimation: true)
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw GridFailure.timeout }
             return service
         } catch {
-            connection?.http.invalidateAndCancel()
             shutdown(process, input: input.fileHandleForWriting, directory: directory)
             throw error
         }
@@ -216,8 +216,11 @@ private final class GridSession: @unchecked Sendable {
         throw GridFailure.invalidResponse
     }
 
-    func close() {
+    deinit {
         http.invalidateAndCancel()
+    }
+
+    func close() {
         Self.shutdown(process, input: input, directory: directory)
     }
 

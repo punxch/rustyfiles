@@ -288,15 +288,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         // hold the autosave name, and then the new one would keep the default size
         if !window.setFrameAutosaveName("rustyfiles.window") { window.setFrameUsingName("rustyfiles.window") }
         window.delegate = self
-        if GridRPC.animationEnabled {
-            let center = NotificationCenter.default
-            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                         NSWindow.didChangeOcclusionStateNotification] {
-                center.addObserver(self, selector: #selector(updateGridActivity), name: name, object: window)
-            }
-            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
-                center.addObserver(self, selector: #selector(updateGridActivity), name: name, object: nil)
-            }
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification] {
+            center.addObserver(self, selector: #selector(updateGridActivity), name: name, object: window)
+        }
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            center.addObserver(self, selector: #selector(updateGridActivity), name: name, object: nil)
         }
         wire()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
@@ -391,10 +389,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     @objc private func updateGridActivity() {
-        guard GridRPC.animationEnabled else { return }
+        let animate = AppSettings.gridAnimation
         let visible = NSApp.isActive && window?.isKeyWindow == true && window?.occlusionState.contains(.visible) == true
-        leftList.previewPane.setGridActive(visible && !(dual && rightActive))
-        rightList.previewPane.setGridActive(visible && dual && rightActive)
+        leftList.previewPane.setGridActive(!animate || (visible && !(dual && rightActive)))
+        rightList.previewPane.setGridActive(!animate || (visible && dual && rightActive))
     }
 
     /// The interface scale; a bigger one takes the taller title bar, so the window buttons
@@ -425,6 +423,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// lenses find their places again, or go, when the material changed).
     @objc private func settingsChanged(_ note: Notification) {
         let key = AppSettings.changedKey(note)
+        if key == "gridAnimation" { updateGridActivity() }
         if key == "material" || key == "theme" { applyMaterial() }
         if key == "interfacePercent" { applyScale() }
         if key == "tabPath" || key == "tabCloseButtons" || key == "tabsFitNames" || key == "tabTerminal" || key == "dualPaneTabTitles" { refreshTabs() }

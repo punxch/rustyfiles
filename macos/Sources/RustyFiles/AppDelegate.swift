@@ -200,12 +200,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
             // a sheet left open would hold the quit back
             if let sheet = main?.attachedSheet { main?.endSheet(sheet) }
-            DispatchQueue.main.async { exit(0) }
+            Task {
+                await PreviewProviderClient.shared.stop().value
+                exit(0)
+            }
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let client = PreviewProviderClient.shared
+        guard client.hasSession else { return .terminateNow }
+        let stopped = client.stop()
+        Task {
+            await stopped.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        PreviewProviderClient.shared.stop()
         saveSession()
         FerryService.shared.stop()
     }

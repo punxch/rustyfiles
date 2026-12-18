@@ -38,11 +38,13 @@ enum GridRPC {
     static let limit = 64 * 1024
     static let jpeg = "image/jpeg"
     static let sequence = "image/avif-sequence"
-    #if RF_GRID_ANIMATION_TEST
-    static let animationEnabled = true
-    #else
-    static let animationEnabled = false
-    #endif
+
+    static func openFile(_ relativePath: String, in directory: URL, flags: Int32) -> Int32 {
+        let root = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { return -1 }
+        defer { close(root) }
+        return openat(root, relativePath, flags | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+    }
 
     enum Mode: String {
         case still = "static", auto
@@ -82,7 +84,7 @@ enum GridRPC {
         let formats: [String]
 
         @discardableResult
-        func check(allowAnimation: Bool = animationEnabled) throws -> Mode {
+        func check(allowAnimation: Bool = false) throws -> Mode {
             guard protocolMajor == 1, !version.isEmpty, formats.contains(jpeg) else { throw GridFailure.incompatible }
             return allowAnimation && formats.contains(sequence) ? .auto : .still
         }
@@ -163,8 +165,7 @@ enum GridRPC {
 
         func read(in directory: URL) throws -> GridPresentation {
             try validate()
-            // Have the kernel reject a link in any component during the open itself.
-            let fd = open(directory.path + "/" + relativePath, O_CLOEXEC | O_NOFOLLOW_ANY | O_RDONLY | O_NONBLOCK)
+            let fd = GridRPC.openFile(relativePath, in: directory, flags: O_RDONLY)
             guard fd >= 0 else { throw GridFailure.invalidArtifact }
             defer { close(fd) }
             var info = stat()

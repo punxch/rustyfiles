@@ -911,6 +911,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             previewPane.needsLayout = true
         case "gridPreview":
             updatePreview()
+        case "gridAnimation":
+            previewPane.reloadGrid()
         case "showCommandBar", "showStatusBar", "previewPosition", "toolbarHidden", "toolbarAdded":
             commandBar.needsLayout = true
             card.needsLayout = true

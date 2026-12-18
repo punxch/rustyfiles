@@ -23,12 +23,15 @@ If ImageIO returns the cover alone, record the failure and keep the Mac on JPEG.
 The mock checks the interim JPEG, a direct animation hit, and fallback after a damaged artifact or failed upgrade.
 To test a real service, set `RF_GRID_TEST_PROGRAM` to the packaged Mac executable and rerun `testService` without `GRID_MOCK_CASE`.
 
-Install and enable the test add-on. Open the debug app and select the sample.
+Install the test add-on. In Settings, open Appearance and turn on **Video contact sheets with Gridthumb**.
+Turn on **Animate Gridthumb previews** and select the sample.
 Check the JPEG and the loop, then select another file and return to test the warm cache.
 Capture two distinct frames and check that the loop restarts every 1.5 seconds.
 Switch panes, hide the preview, and change windows during generation and playback.
 Check in Instruments that frame updates stop while inactive and measure drawing on a Retina display.
-Repeat with software capture. Run T03, T04, T07, T09, T10, and T11 before enabling animation for users.
+Repeat with software capture and run T03, T04, T07, T09, T10, and T11.
 
-Unset `RF_GRID_ANIMATION_TEST` and rebuild to return to JPEG.
-Release builds always request JPEG.
+Release builds leave both switches off by default. The test flag only changes the default
+for animation in debug builds. With the same selection, turn animation off to return to
+JPEG. Turn off contact sheets to restore Quick Look. Quit and check that the service
+and its session directory have gone away.

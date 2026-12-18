@@ -288,6 +288,10 @@ final class PreviewPane: FlippedView {
         show(shown, item: gridItem, force: true)
     }
 
+    func reloadGrid() {
+        if gridItem != nil { reload() }
+    }
+
     private func setProperties(_ list: [(String, String)]) {
         properties = list
         rows.subviews.forEach { $0.removeFromSuperview() }
