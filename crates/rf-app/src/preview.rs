@@ -17,6 +17,8 @@ use crate::theme::{self, Palette};
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+#[path = "preview_grid.rs"]
+mod grid;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 const PREVIEW_PX: u32 = 384;
@@ -55,6 +57,7 @@ enum PreviewText {
 
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
+    grid: grid::GridPreview,
     text: Option<(PathBuf, PreviewText)>,
     /// The code colours of the text above, made off the UI thread by the same highlighter the Space preview uses
     /// (issue 3679). None while they are on their way and for a file that is not code.
@@ -307,7 +310,8 @@ enum TargetDecision {
 /// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
-        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size => {
+        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            && ea.created_ms == eb.created_ms && ea.kind == eb.kind && ea.is_cloud_placeholder() == eb.is_cloud_placeholder() => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
         (None, None) => TargetDecision::Same,
@@ -318,8 +322,10 @@ fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Ent
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.on_release(|pv, cx| pv.grid.clear(cx)).detach();
         Self {
             target: None,
+            grid: grid::GridPreview::new(),
             text: None,
             spans: None,
             folder_size: None,
@@ -598,7 +604,7 @@ impl Preview {
             cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
             let _ = this.update(cx, |pv, cx| {
                 pv._autoplay_task = None;
-                if pv.is_hidden() || pv.player.is_some() {
+                if pv.is_hidden() || pv.player.is_some() || pv.grid.active() || pv.diff.is_some() || !cx.global::<crate::settings::Settings>().preview_autoplay_video {
                     return;
                 }
                 if pv.target.as_ref().is_some_and(|(p, _)| *p == target_path) && pv.real_of(&target_path).is_some() {
@@ -1103,6 +1109,7 @@ impl Preview {
             }
             TargetDecision::New => {}
         }
+        self.grid.clear(cx);
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
@@ -1543,6 +1550,7 @@ impl Preview {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.diff.take().is_none() {
                             // a song or a video of the file under the cursor stops: the pane no longer shows it
+                            this._autoplay_task = None;
                             this.stop_player();
                             let (left, right) = pair.clone();
                             let view = cx.new(|cx| crate::look::viewers::compare::CompareView::new(left, right, cx));
@@ -1588,14 +1596,15 @@ impl Preview {
         if self.large {
             return self.render_large(path, e, window, cx);
         }
-        if let Some(size) = self.wide {
+        if let Some(size) = self.wide && (!self.grid.active() || cx.global::<crate::settings::Settings>().preview_details) {
             return self.render_wide(path, e, size, window, cx);
         }
         let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let playable = !handler && self.playable(&path, &e);
+        let grid = self.grid.element(&p, cx);
+        let handler = grid.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let playable = grid.is_none() && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
@@ -1608,7 +1617,13 @@ impl Preview {
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
         let picture_default = if handler { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
         let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
-        let visual_box: AnyElement = if video_on {
+        let visual_box: AnyElement = if let Some(grid) = grid {
+            div()
+                .w_full()
+                .map(|d| if fill { d.flex_1().min_h_0() } else { d.h(px(picture_h)).flex_shrink_0() })
+                .child(grid)
+                .into_any_element()
+        } else if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();
             let hp = path.clone();
@@ -2219,6 +2234,16 @@ mod tests {
             assert!(!has_picture_to_ask(&e), "{}", e.name);
             assert_eq!(pane_ask_px(&e, 384), 384, "{}", e.name);
         }
+    }
+
+    #[test]
+    fn gridthumb_reloads_for_a_replacement_or_offline_copy_at_the_same_path() {
+        use super::{TargetDecision, target_decision};
+        let video = |created, attrs| Some((std::path::PathBuf::from(r"C:\media\film.mp4"), Entry::new("film.mp4", EntryKind::File, 4096, 100, created, attrs)));
+        let first = video(80, 0);
+        assert_eq!(target_decision(&first, &video(80, 0)), TargetDecision::Same);
+        assert_eq!(target_decision(&first, &video(90, 0)), TargetDecision::New);
+        assert_eq!(target_decision(&first, &video(80, rf_core::attrs::RECALL_ON_DATA_ACCESS)), TargetDecision::New);
     }
 
     /// Issue 3526: after a rename the listing arrives under the new name at the same path, size and time.

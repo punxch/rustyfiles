@@ -1295,6 +1295,8 @@ pub struct Settings {
     /// the Properties can have an option to hide".
     pub preview_details: bool,
     pub preview_autoplay_video: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gridthumb_preview: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
     pub renderer: RendererPref,
     pub restore_session: bool,
@@ -2702,6 +2704,7 @@ impl Default for Settings {
             tab_terminal_button: true,
             preview_details: true,
             preview_autoplay_video: false,
+            gridthumb_preview: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,
             type_to_filter: false,

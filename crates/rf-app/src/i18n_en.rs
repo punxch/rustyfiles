@@ -683,6 +683,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekme sütununu aç", "Open the tabs column"),
     ("Sekmeler, tarayıcılardaki dikey sekmeler gibi pencerenin solunda bir sütunda durur; üstte bir şeritte değil.", "The tabs stand in a column down the left of the window instead of a strip across the top, as in browsers."),
     ("Önizlemede dosya bilgileri", "File details in the preview"),
+    ("Gridthumb ile video önizlemesi", "Preview videos with Gridthumb"),
+    ("Gridthumb eklentisi yüklüyse yerel videodan dokuz kareyi 3 × 3 düzende gösterir.", "Shows a 3 × 3 grid of frames from a local video. Requires the Gridthumb add-on."),
     ("Bu konumu gizle", "Hide this place"),
     ("Sekmelerde ara", "Search tabs"),
     ("Quick jump", "Quick jump"),

@@ -20,9 +20,13 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
-        let playable = !handler && self.playable(&path, &e);
+        let grid = self.grid.element(&p, cx);
+        let handler = grid.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let playable = grid.is_none() && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
+        if self.grid.fell_back() {
+            self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
+        }
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
 
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
@@ -30,7 +34,7 @@ impl Preview {
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
             VisualKind::Compact
-        } else if handler || (playable && video) {
+        } else if grid.is_some() || handler || (playable && video) {
             VisualKind::Wide
         } else if playable {
             // audio: the player bar stands under the picture and needs a box wide enough for it
@@ -53,7 +57,9 @@ impl Preview {
         // ---- the picture, and under it the player bar
         let bar_h = if playable { 36. + 8. } else { 0. };
         let (vw, vh) = (inner.visual_w, (inner.visual_h - bar_h).max(40.));
-        let visual: AnyElement = if video_on {
+        let visual: AnyElement = if let Some(grid) = grid {
+            div().w(px(vw)).h(px(vh)).flex_shrink_0().child(grid).into_any_element()
+        } else if video_on {
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()

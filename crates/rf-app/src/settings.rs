@@ -333,6 +333,9 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if s.hyperdrive_enabled != old.hyperdrive_enabled && !crate::background::side_process() && !crate::background::one_shot() {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
+    if old.gridthumb_preview && !s.gridthumb_preview {
+        crate::preview_provider::shutdown();
+    }
     s.apply_side_effects();
     if window_changed {
         apply_window_theme(cx);

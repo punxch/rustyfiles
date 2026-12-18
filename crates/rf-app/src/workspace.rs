@@ -2811,6 +2811,13 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_window_visibility(window, |this: &mut Self, visibility, _, cx| {
+            if !visibility.is_visible() {
+                this.preview.update(cx, |pv, cx| pv.set_grid_source(None, cx));
+            }
+            cx.notify();
+        })
+        .detach();
         // Keep the latest placement while the HWND is alive. Closing the native frame can
         // destroy it before GPUI is able to update the workspace from its should-close callback.
         remember_placement(window, cx);
@@ -12354,7 +12361,8 @@ impl Render for Workspace {
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
         let overlay_open = self.dialog.is_some() || crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.quick_jump.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx) || crate::torrent_choice::is_open(window, cx);
-        let covered = !pane_shown || overlay_open || self.quick_look.is_some();
+        let covered = !pane_shown || overlay_open || self.quick_look.is_some()
+            || (!window.is_visible() && cx.global::<crate::settings::Settings>().gridthumb_preview);
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
         if window.is_window_active() {
@@ -12423,16 +12431,30 @@ impl Render for Workspace {
                         }),
                 )
         });
-        let preview = if pane_shown && !preview_bottom {
+        if pane_shown {
             // The pane keeps what it shows while a name is edited: a preview handler loading the next item (Tab goes on to its
             // name) takes the keyboard, and the rename box closed (issue 653: Tab renaming stopped with the preview pane open). It
             // follows once the rename ends.
-            if self.active_tab().read(cx).renaming.is_none() {
-                let target = self.pane_target(cx);
-                self.preview.update(cx, |pv, cx| pv.set_target(target, cx));
-            }
+            let tab = self.active_tab();
+            let view = tab.read(cx);
+            let target = view.renaming.is_none().then(|| self.pane_target(cx));
+            #[cfg(windows)]
+            let virtual_pane = self.cloud_preview.is_some() || self.device_preview.is_some();
+            #[cfg(not(windows))]
+            let virtual_pane = false;
+            let source = (!virtual_pane && window.is_visible() && self.picker.is_none() && view.selected.len() <= 1).then_some(tab.entity_id());
             let pair = self.preview_pair(cx);
-            self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));
+            self.preview.update(cx, |pv, cx| {
+                if let Some(target) = target {
+                    pv.set_target(target, cx);
+                }
+                pv.set_pair(pair, cx);
+                pv.set_grid_source(source, cx);
+            });
+        } else {
+            self.preview.update(cx, |pv, cx| pv.set_grid_source(None, cx));
+        }
+        let preview = if pane_shown && !preview_bottom {
             if floating_preview {
                 let pw = self.preview_w.min((main_row_width - FLOATING_PREVIEW_EDGE).max(PREVIEW_MIN)).min(main_row_width);
                 Some(

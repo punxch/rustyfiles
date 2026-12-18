@@ -4262,6 +4262,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizlemenin altında türü, boyutu, tarihleri ve konumu gösterir")),
         sw("preview-details", p, s.preview_details, |s, v| s.preview_details = v),
     )));
+    #[cfg(windows)]
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::PanelRight,
+        t!("Gridthumb ile video önizlemesi"),
+        Some(t!("Gridthumb eklentisi yüklüyse yerel videodan dokuz kareyi 3 × 3 düzende gösterir.")),
+        sw("gridthumb-preview", p, s.gridthumb_preview, |s, v| s.gridthumb_preview = v),
+    )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Play,
