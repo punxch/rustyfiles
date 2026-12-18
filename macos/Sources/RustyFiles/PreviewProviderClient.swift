@@ -1,6 +1,28 @@
 import Foundation
 import ImageIO
 
+typealias GridInterim = @MainActor (CGImage) throws -> Void
+
+@MainActor
+final class GridPane {
+    private let id = UUID().uuidString
+    private var seq = 0
+
+    func load(_ mode: GridRPC.Mode,
+              fetch: (GridRPC.Subscription) async throws -> GridPresentation) async throws -> GridPresentation {
+        func next(_ mode: GridRPC.Mode) throws -> GridRPC.Subscription {
+            try Task.checkCancellation()
+            seq += 1
+            return GridRPC.Subscription(pane: id, seq: seq, ticket: UUID().uuidString, mode: mode)
+        }
+        do {
+            return try await fetch(next(mode))
+        } catch GridFailure.animationUnavailable where mode == .auto {
+            return try await fetch(next(.still))
+        }
+    }
+}
+
 @MainActor
 final class PreviewProviderClient {
     static let shared = PreviewProviderClient { Addons.program("gridthumb") }
@@ -50,21 +72,31 @@ final class PreviewProviderClient {
         }
     }
 
-    func preview(_ url: URL, pane: String, seq: Int) async throws -> CGImage {
+    func preview(_ url: URL, pane: GridPane, interim: @escaping GridInterim) async throws -> GridPresentation {
         let startingEpoch = epoch
         guard let source = await Task.detached(operation: { GridSource(url) }).value else { throw GridFailure.unavailable }
         guard epoch == startingEpoch else { throw CancellationError() }
         for attempt in 0...1 {
             let session = try await connect()
             let current = epoch
+            var canReconnect = attempt == 0
             do {
-                let image = try await session.preview(url, source: source, pane: pane, seq: seq)
+                let image = try await pane.load(session.mode) { request in
+                    guard current == self.epoch else { throw CancellationError() }
+                    if request.mode != session.mode { canReconnect = false }
+                    return try await session.preview(url, source: source, request: request) { image in
+                        try Task.checkCancellation()
+                        guard current == self.epoch, session.running else { throw GridFailure.unavailable }
+                        canReconnect = false
+                        try interim(image)
+                    }
+                }
                 try Task.checkCancellation()
                 guard current == epoch, session.running else { throw GridFailure.unavailable }
                 return image
             } catch {
                 try Task.checkCancellation()
-                guard attempt == 0, !session.running, current == epoch else { throw error }
+                guard canReconnect, !session.running, current == epoch else { throw error }
                 stop()
             }
         }
@@ -87,6 +119,7 @@ private final class GridSession: @unchecked Sendable {
     private let token: String
     private let directory: URL
     private let http: URLSession
+    private(set) var mode: GridRPC.Mode = .still
     var running: Bool { process.isRunning }
 
     private init(process: Process, input: FileHandle, endpoint: URL, token: String, directory: URL) {
@@ -157,7 +190,7 @@ private final class GridSession: @unchecked Sendable {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw GridFailure.timeout }
             let caps: GridRPC.Capabilities = try await service.call("capabilities", ["protocolMajor": 1], timeout: remaining)
-            try caps.check()
+            service.mode = try caps.check()
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw GridFailure.timeout }
             return service
         } catch {
@@ -219,8 +252,8 @@ private final class GridSession: @unchecked Sendable {
         return try GridRPC.decode(Value.self, from: data, id: id)
     }
 
-    func preview(_ url: URL, source: GridSource, pane: String, seq: Int) async throws -> CGImage {
-        let request = GridRPC.Subscription(pane: pane, seq: seq, ticket: UUID().uuidString)
+    func preview(_ url: URL, source: GridSource, request: GridRPC.Subscription,
+                 interim: GridInterim) async throws -> GridPresentation {
         try Task.checkCancellation()
         defer {
             Task.detached { [self] in
@@ -230,13 +263,25 @@ private final class GridSession: @unchecked Sendable {
         let submission: GridRPC.Accepted = try await call("preview.submit", request.submit(url))
         guard submission.accepted else { throw GridFailure.failed }
         var revision = 0
+        var displayed = false
         while true {
             let status: GridRPC.Status = try await call("preview.wait", request.wait(after: revision))
             if let artifact = try status.result(for: request, after: revision) {
                 try Task.checkCancellation()
-                let image = try artifact.read(in: directory)
-                guard GridSource(url) == source else { throw GridFailure.failed }
-                return image
+                let image: GridPresentation
+                do {
+                    image = try artifact.read(in: directory)
+                } catch {
+                    try Task.checkCancellation()
+                    guard GridSource(url) == source else { throw GridFailure.sourceChanged }
+                    if !displayed && artifact.format == GridRPC.sequence { throw GridFailure.animationUnavailable }
+                    throw error
+                }
+                guard GridSource(url) == source else { throw GridFailure.sourceChanged }
+                if status.final { return image }
+                guard !displayed, case .still(let jpeg) = image else { throw GridFailure.invalidResponse }
+                try await interim(jpeg)
+                displayed = true
             }
             if revision == status.rev { try await Task.sleep(for: .milliseconds(25)) }
             revision = status.rev

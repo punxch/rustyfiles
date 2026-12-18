@@ -62,6 +62,29 @@ final class GridPreviewTests: XCTestCase {
         }
     }
 
+    func testNegotiationAndStagedResults() throws {
+        let caps = GridRPC.Capabilities(protocolMajor: 1, version: "1", formats: ["image/jpeg", "image/avif-sequence"])
+        XCTAssertEqual(try caps.check(allowAnimation: false), .still)
+        XCTAssertEqual(try caps.check(allowAnimation: true), .auto)
+        XCTAssertEqual(try GridRPC.Capabilities(protocolMajor: 1, version: "1", formats: ["image/jpeg"])
+            .check(allowAnimation: true), .still)
+        let cases = try fixtures()
+        let call = try XCTUnwrap(cases["autoSubmit"] as? Object)
+        let url = URL(fileURLWithPath: "/Users/demo/Movies/sample.mp4")
+        var request = GridRPC.Subscription(pane: "right", seq: 43, ticket: "t-43", mode: .auto)
+        XCTAssertEqual(try json(request.submit(url)), try json(try XCTUnwrap(call["params"])))
+        let jpeg = try GridRPC.decode(GridRPC.Status.self, from: json(try XCTUnwrap(cases["staticStage"])), id: "call-6")
+        let sequence = try GridRPC.decode(GridRPC.Status.self, from: json(try XCTUnwrap(cases["animationStage"])), id: "call-7")
+        XCTAssertEqual(try jpeg.result(for: request, after: 0)?.format, "image/jpeg")
+        XCTAssertNil(try jpeg.result(for: request, after: jpeg.rev))
+        XCTAssertEqual(try sequence.result(for: request, after: jpeg.rev)?.format, "image/avif-sequence")
+        XCTAssertEqual(try sequence.result(for: request, after: 0)?.format, "image/avif-sequence")
+        XCTAssertThrowsError(try sequence.result(for: request, after: sequence.rev))
+        request.mode = .still
+        XCTAssertThrowsError(try jpeg.result(for: request, after: 0))
+        XCTAssertThrowsError(try sequence.result(for: request, after: jpeg.rev))
+    }
+
     private func temporaryFolder() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -106,7 +129,8 @@ final class GridPreviewTests: XCTestCase {
         try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: false)
         let inside = assets.appendingPathComponent("grid.jpg")
         try FileManager.default.copyItem(at: file, to: inside)
-        XCTAssertEqual(try item.read(in: dir).height, 2)
+        guard case .still(let decoded) = try item.read(in: dir) else { return XCTFail("Expected a JPEG") }
+        XCTAssertEqual(decoded.height, 2)
         try Data([0xff, 0xd8]).write(to: inside)
         XCTAssertThrowsError(try item.read(in: dir))
     }
@@ -121,22 +145,23 @@ final class GridPreviewTests: XCTestCase {
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
         let newImage = try XCTUnwrap(oldImage.cropping(to: CGRect(x: 0, y: 0, width: 4, height: 4)))
         var delayed: CheckedContinuation<Void, Never>?
-        view.show { _ in
+        view.show { _, interim in
             await withCheckedContinuation { continuation in
                 delayed = continuation
                 first.fulfill()
             }
             stale.fulfill()
-            return oldImage
+            try interim(oldImage)
+            return .still(oldImage)
         } fallback: { XCTFail("Replaced selection fell back") }
         await fulfillment(of: [first], timeout: 2)
-        view.show { _ in
+        view.show { _, _ in
             XCTFail("Brief intermediate selection was submitted")
-            return oldImage
+            return .still(oldImage)
         } fallback: { XCTFail("Intermediate selection fell back") }
-        view.show { _ in
+        view.show { _, _ in
             last.fulfill()
-            return newImage
+            return .still(newImage)
         } fallback: { XCTFail("Current selection fell back") }
         await fulfillment(of: [last], timeout: 2)
         delayed?.resume()
@@ -144,6 +169,137 @@ final class GridPreviewTests: XCTestCase {
         XCTAssertEqual(view.image?.representations.first?.pixelsWide, 4)
         view.clear()
         XCTAssertNil(view.image)
+    }
+
+    @MainActor
+    func testStaticRetryIsBoundedAndUsesANewSubscription() async throws {
+        let pane = GridPane()
+        var attempts = [GridRPC.Subscription]()
+        do {
+            _ = try await pane.load(.auto) { request in
+                attempts.append(request)
+                throw GridFailure.animationUnavailable
+            }
+            XCTFail("Both requests failed")
+        } catch GridFailure.animationUnavailable {}
+        XCTAssertEqual(attempts.map(\.mode), [.auto, .still])
+        let first = try XCTUnwrap(attempts.first), last = try XCTUnwrap(attempts.last)
+        XCTAssertEqual(first.pane, last.pane)
+        XCTAssertGreaterThan(last.seq, first.seq)
+        XCTAssertNotEqual(first.ticket, last.ticket)
+        do {
+            _ = try await pane.load(.auto) { request in
+                XCTAssertGreaterThan(request.seq, last.seq)
+                attempts.append(request)
+                throw GridFailure.invalidResponse
+            }
+            XCTFail("Invalid reply was accepted")
+        } catch GridFailure.invalidResponse {}
+        XCTAssertEqual(attempts.count, 3)
+    }
+
+    private func frame() throws -> CGImage {
+        try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+    }
+
+    func testPlaybackTimestampsAndBounds() throws {
+        let image = try frame()
+        let animation = try GridAnimation(width: 8, height: 8) { _ in image }
+        XCTAssertEqual(animation.position(afterNanoseconds: 49_999_999).index, 0)
+        XCTAssertEqual(animation.position(afterNanoseconds: 50_000_000).index, 1)
+        XCTAssertEqual(animation.position(afterNanoseconds: 1_499_999_999).index, 29)
+        XCTAssertEqual(animation.position(afterNanoseconds: 1_500_000_000).index, 0)
+        XCTAssertEqual(animation.position(afterNanoseconds: 3_120_000_000).delay, 30_000_000)
+        XCTAssertThrowsError(try GridAnimation(width: 1024, height: 1024) { _ in
+            XCTFail("Oversized animation reached the decoder")
+            return image
+        })
+        XCTAssertThrowsError(try GridAnimation(width: 8, height: 7) { _ in image })
+    }
+
+    @MainActor
+    func testFallsBackOnceWithoutAUsableGrid() async throws {
+        let view = GridPreviewView()
+        let native = expectation(description: "Native preview")
+        native.assertForOverFulfill = true
+        view.show { _, _ in throw GridFailure.failed } fallback: { native.fulfill() }
+        await fulfillment(of: [native], timeout: 2)
+        XCTAssertTrue(view.isHidden)
+        XCTAssertNil(view.image)
+        view.active = false
+        view.active = true
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(view.isHidden)
+    }
+
+    @MainActor
+    func testRetainsJPEGAfterUpgradeFailure() async throws {
+        let image = try frame(), view = GridPreviewView()
+        let displayed = expectation(description: "JPEG delivered")
+        view.show { _, interim in
+            try interim(image)
+            displayed.fulfill()
+            throw GridFailure.invalidArtifact
+        } fallback: { XCTFail("JPEG was discarded") }
+        await fulfillment(of: [displayed], timeout: 2)
+        XCTAssertEqual(view.image?.representations.first?.pixelsWide, 8)
+        view.clear()
+    }
+
+    @MainActor
+    func testAnimationStopsWhenInactiveOrCleared() async throws {
+        let image = try frame(), view = GridPreviewView()
+        let sequence = try GridAnimation(width: 8, height: 8) { _ in image }
+        func waitForChange(from previous: NSImage?) async throws {
+            for _ in 0..<100 {
+                if view.image !== previous, view.image?.representations.first?.pixelsWide == 8 { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("Playback did not advance")
+        }
+        view.show { _, _ in .animation(sequence) } fallback: { XCTFail("Playback failed") }
+        try await waitForChange(from: nil)
+        try await waitForChange(from: view.image)
+        view.active = false
+        let frozen = view.image
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(view.image === frozen)
+        view.active = true
+        try await waitForChange(from: frozen)
+        view.clear()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(view.image)
+    }
+
+    func testRealGridSequence() throws {
+        guard let path = ProcessInfo.processInfo.environment["GRID_MOCK_AVIF"] else {
+            throw XCTSkip("Set GRID_MOCK_AVIF to the 852 by 480 M0 grid.avif")
+        }
+        let dir = try temporaryFolder()
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("assets"), withIntermediateDirectories: false)
+        let item = GridRPC.Artifact(relativePath: "assets/grid.avif", format: "image/avif-sequence", width: 852, height: 480)
+        let file = dir.appendingPathComponent(item.relativePath)
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        try GridAnimation.checkTiming(data)
+        var badTiming = data
+        let stts = try XCTUnwrap(data.range(of: Data("stts".utf8)))
+        badTiming[stts.upperBound + 15] ^= 1
+        XCTAssertThrowsError(try GridAnimation.checkTiming(badTiming))
+        var cover = data
+        cover[stts.upperBound + 11] = 1
+        XCTAssertThrowsError(try GridAnimation.checkTiming(cover))
+        try data.write(to: file)
+        guard case .animation(let animation) = try item.read(in: dir) else { return XCTFail("Still cover only") }
+        XCTAssertEqual(animation.frames.count, 30)
+        let pixels = try animation.frames.map { image in
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 64, height: 36, bitsPerComponent: 8,
+                bytesPerRow: 256, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 36))
+            return Data(bytes: try XCTUnwrap(ctx.data), count: 256 * 36)
+        }
+        XCTAssertEqual(Set(pixels).count, 30, "Expected the 30 different frames of the M0 sample")
     }
 
     @MainActor
@@ -155,22 +311,40 @@ final class GridPreviewTests: XCTestCase {
         let client = PreviewProviderClient { URL(fileURLWithPath: program) }
         let file = URL(fileURLWithPath: video)
         let scenario = env["GRID_MOCK_CASE"] ?? "normal"
+        if ["progressive", "direct-hit", "broken-hit", "broken-upgrade", "failed-upgrade"].contains(scenario) {
+            XCTAssertTrue(GridRPC.animationEnabled, "Use RF_GRID_ANIMATION_TEST=1 with a debug build")
+        }
+        var stillCount = 0
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: program))
         XCTAssertNotNil(GridSource(file))
         do {
-            let image = try await client.preview(file, pane: "test", seq: 1)
-            XCTAssertTrue(["normal", "reorder"].contains(scenario))
-            XCTAssertGreaterThan(image.width, 0)
+            let result = try await client.preview(file, pane: GridPane()) { jpeg in
+                XCTAssertGreaterThan(jpeg.width, 0)
+                stillCount += 1
+            }
+            switch result {
+            case .still(let image):
+                XCTAssertTrue(["normal", "reorder", "broken-hit"].contains(scenario))
+                XCTAssertGreaterThan(image.width, 0)
+            case .animation(let animation):
+                XCTAssertTrue(["normal", "progressive", "direct-hit"].contains(scenario))
+                XCTAssertEqual(animation.frames.count, 30)
+            }
         } catch {
             switch scenario {
             case "bad-version": XCTAssertEqual(error as? GridFailure, .incompatible)
             case "exit": XCTAssertEqual(error as? GridFailure, .unavailable)
-            case "error": XCTAssertEqual(error as? GridFailure, .failed)
+            case "error", "failed-upgrade": XCTAssertEqual(error as? GridFailure, .failed)
             case "slow": XCTAssertEqual((error as? URLError)?.code, .timedOut)
             case "oversize", "redirect": XCTAssertEqual(error as? GridFailure, .invalidResponse)
-            case "traversal": XCTAssertEqual(error as? GridFailure, .invalidArtifact)
+            case "traversal", "broken-upgrade": XCTAssertEqual(error as? GridFailure, .invalidArtifact)
             default: XCTFail("Expected a grid, got \(error)")
             }
+        }
+        if ["progressive", "broken-upgrade", "failed-upgrade"].contains(scenario) {
+            XCTAssertEqual(stillCount, 1)
+        } else if scenario.hasSuffix("-hit") {
+            XCTAssertEqual(stillCount, 0)
         }
         await client.stop().value
     }

@@ -16,6 +16,7 @@ final class PreviewPane: FlippedView {
 
     private let visualBox = FlippedView()
     private let grid = GridPreviewView()
+    func setGridActive(_ active: Bool) { grid.active = active }
     private var quickLook: QLPreviewView?
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(wrappingLabelWithString: "")
@@ -188,8 +189,11 @@ final class PreviewPane: FlippedView {
             quickLook?.previewItem = nil
             quickLook?.isHidden = true
             iconView.isHidden = true
-            grid.show { [weak self] pane in
-                let image = try await PreviewProviderClient.shared.preview(url, pane: pane, seq: gen)
+            grid.show { [weak self] pane, interim in
+                let image = try await PreviewProviderClient.shared.preview(url, pane: pane) { [weak self] jpeg in
+                    guard self?.generation == gen else { throw CancellationError() }
+                    try interim(jpeg)
+                }
                 guard self?.generation == gen else { throw CancellationError() }
                 return image
             } fallback: { [weak self] in

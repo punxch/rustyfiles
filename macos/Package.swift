@@ -20,6 +20,8 @@ let package = Package(
             name: "RustyFiles",
             dependencies: ["rf_macFFI"],
             path: "Sources/RustyFiles",
+            swiftSettings: ProcessInfo.processInfo.environment["RF_GRID_ANIMATION_TEST"] == "1"
+                ? [.define("RF_GRID_ANIMATION_TEST", .when(configuration: .debug))] : [],
             linkerSettings: [
                 // The static library by full path, so the linker never picks the .dylib next to it.
                 .unsafeFlags([rustLib]),
