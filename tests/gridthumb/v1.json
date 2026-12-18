@@ -1,0 +1,24 @@
+{
+  "init": {"protocolMajor":1,"session":"00112233445566778899aabbccddeeff","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","cacheDir":"/tmp/gridthumb-test"},
+  "hello": {"protocolMajor":1,"session":"00112233445566778899aabbccddeeff","port":51345},
+  "capabilities": {"jsonrpc":"2.0","id":"call-1","method":"capabilities","params":{"protocolMajor":1}},
+  "capabilitiesReply": {"jsonrpc":"2.0","id":"call-1","result":{"protocolMajor":1,"version":"0.2.0","formats":["image/jpeg"]}},
+  "submit": {"jsonrpc":"2.0","id":"call-2","method":"preview.submit","params":{"pane":"right","seq":42,"ticket":"t-42","path":"/Users/demo/Movies/sample.mp4","mode":"static","formats":["image/jpeg"]}},
+  "accepted": {"jsonrpc":"2.0","id":"call-2","result":{"accepted":true}},
+  "wait": {"jsonrpc":"2.0","id":"call-3","method":"preview.wait","params":{"ticket":"t-42","after":0,"waitMs":1000}},
+  "ready": {"jsonrpc":"2.0","id":"call-3","result":{"ticket":"t-42","seq":42,"rev":2,"state":"ready","final":true,"artifact":{"relativePath":"assets/8c920f/grid.jpg","format":"image/jpeg","width":852,"height":480},"futureField":1}},
+  "cancel": {"jsonrpc":"2.0","id":"call-4","method":"preview.cancel","params":{"pane":"right","seq":42,"ticket":"t-42"}},
+  "cancelled": {"jsonrpc":"2.0","id":"call-4","result":{"cancelled":true}},
+  "autoSubmit": {"jsonrpc":"2.0","id":"call-5","method":"preview.submit","params":{"pane":"right","seq":43,"ticket":"t-43","path":"/Users/demo/Movies/sample.mp4","mode":"auto","formats":["image/jpeg","image/avif-sequence"]}},
+  "staticStage": {"jsonrpc":"2.0","id":"call-6","result":{"ticket":"t-43","seq":43,"rev":2,"state":"ready","final":false,"artifact":{"relativePath":"assets/8c920f/grid.jpg","format":"image/jpeg","width":852,"height":480}}},
+  "animationStage": {"jsonrpc":"2.0","id":"call-7","result":{"ticket":"t-43","seq":43,"rev":3,"state":"ready","final":true,"artifact":{"relativePath":"assets/8c9210/grid.avif","format":"image/avif-sequence","width":852,"height":480}}},
+  "invalidReady": [
+    {"ticket":"another"}, {"seq":40}, {"rev":0}, {"seq":9007199254740992},
+    {"artifact":{"relativePath":"/tmp/grid.jpg"}}, {"artifact":{"relativePath":"C:/grid.jpg"}},
+    {"artifact":{"relativePath":"assets/../grid.jpg"}}, {"artifact":{"relativePath":"assets/\\grid.jpg"}},
+    {"artifact":{"relativePath":"assets/out.png"}}, {"artifact":{"relativePath":"assets/a./grid.jpg"}},
+    {"artifact":{"relativePath":"cache/grid.jpg"}}, {"artifact":{"relativePath":"assets//grid.jpg"}},
+    {"artifact":{"format":"image/avif-sequence"}}, {"artifact":{"width":65536}}, {"artifact":{"height":0}},
+    {"artifact":{"width":8192,"height":8192}}, {"final":false}, {"state":"undocumented"}
+  ]
+}
