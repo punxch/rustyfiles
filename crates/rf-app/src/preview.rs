@@ -322,7 +322,7 @@ fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Ent
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
-        cx.on_release(|pv, cx| pv.grid.clear(cx)).detach();
+        cx.on_release(|pv, cx| pv.grid.retarget(false, cx)).detach();
         Self {
             target: None,
             grid: grid::GridPreview::new(),
@@ -1109,7 +1109,10 @@ impl Preview {
             }
             TargetDecision::New => {}
         }
-        self.grid.clear(cx);
+        let keep_grid = matches!((&self.target, &target), (Some((a, old)), Some((b, new)))
+            if a != b && icons::category(old) == Category::Video && icons::category(new) == Category::Video
+                && !new.is_cloud_placeholder() && crate::preview_provider::candidate(b));
+        self.grid.retarget(keep_grid, cx);
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
@@ -1123,9 +1126,12 @@ impl Preview {
             self.trace.selected(&e.ext, e.size);
         }
         // redraw once the hold is over: the icon then shows if the thumbnail still isn't there
-        self._hold_task = self.last_thumb.as_ref().map(|_| cx.spawn(async move |this, cx| {
+        self._hold_task = (self.last_thumb.is_some() || self.grid.holding()).then(|| cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOLD).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |pv, cx| {
+                pv.grid.release_hold(cx);
+                cx.notify();
+            });
         }));
         self.stop_player();
         self._autoplay_task = None;
@@ -1602,7 +1608,7 @@ impl Preview {
         let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
-        let grid = self.grid.element(&p, cx);
+        let grid = self.grid_element(&p, cx);
         let handler = grid.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = grid.is_none() && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);

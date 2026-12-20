@@ -20,7 +20,7 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
-        let grid = self.grid.element(&p, cx);
+        let grid = self.grid_element(&p, cx);
         let handler = grid.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = grid.is_none() && !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);

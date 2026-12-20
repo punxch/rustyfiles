@@ -11,6 +11,7 @@ use futures::future::{Either, select};
 use super::*;
 use crate::{preview_provider as provider, preview_trace};
 use crate::settings::Settings;
+use provider::{Frames, Update};
 
 const FIRST: Duration = Duration::from_secs(8);
 const UPGRADE: Duration = Duration::from_secs(12);
@@ -35,6 +36,12 @@ pub(super) struct GridPreview {
     attempted_source: Option<Source>,
     still: Option<Rc<Picture>>,
     stage: Stage,
+    held: Option<Held>,
+}
+
+struct Held {
+    source: Source,
+    picture: Rc<Picture>,
 }
 
 enum Stage {
@@ -55,44 +62,10 @@ impl Drop for Request {
     }
 }
 
-struct Frames {
-    image: Arc<RenderImage>,
-    differs: Vec<bool>,
-}
-
-enum Update {
-    Decoded(Frames),
-    SourceChanged,
-}
-
-impl Frames {
-    fn prepare(output: provider::Output, cancelled: &AtomicBool) -> Option<Self> {
-        let mut differs = vec![false];
-        let image = match output {
-            provider::Output::SourceChanged => return None,
-            provider::Output::Still(rgba) => RenderImage::from_frames([ImageFrame::from_rgba(rgba, Duration::ZERO).ok()?]),
-            provider::Output::Animation { mut frames, frame_time } => {
-                if frames.len() != 30 || frame_time.is_zero() { return None; }
-                differs.extend(frames.iter().skip(1).map(|frame| frame != &frames[0]));
-                if !differs.iter().any(|&d| d) {
-                    frames.truncate(1);
-                    differs.truncate(1);
-                }
-                let mut ready = Vec::with_capacity(frames.len());
-                for frame in frames {
-                    if cancelled.load(Ordering::Acquire) { return None; }
-                    ready.push(ImageFrame::from_rgba(frame, frame_time).ok()?);
-                }
-                RenderImage::from_frames(ready)
-            }
-        };
-        Some(Self { image: Arc::new(image), differs })
-    }
-}
-
 struct Picture {
     frames: Frames,
     started: Cell<Option<Instant>>,
+    last_frame: Cell<usize>,
     changed: Cell<bool>,
     looped: Cell<bool>,
     tick: Cell<Option<Task<()>>>,
@@ -101,7 +74,7 @@ struct Picture {
 
 impl Picture {
     fn new(frames: Frames, deadline: Option<Instant>) -> Rc<Self> {
-        Rc::new(Self { frames, started: Cell::new(None), changed: Cell::new(false), looped: Cell::new(false), tick: Cell::new(None), deadline })
+        Rc::new(Self { frames, last_frame: Cell::new(0), started: Cell::new(None), changed: Cell::new(false), looped: Cell::new(false), tick: Cell::new(None), deadline })
     }
 
     fn retire(&self, cx: &mut App) {
@@ -122,6 +95,7 @@ impl Picture {
     }
 
     fn painted(&self, now: Instant, index: usize) -> Option<&'static str> {
+        self.last_frame.set(index);
         let image = &self.frames.image;
         let Some(start) = self.started.get() else {
             self.started.set(Some(now));
@@ -140,7 +114,7 @@ impl Picture {
 
 impl GridPreview {
     pub(super) fn new() -> Self {
-        Self { pane: provider::new_pane(), seq: 0, attempted_source: None, still: None, stage: Stage::Idle }
+        Self { pane: provider::new_pane(), seq: 0, attempted_source: None, still: None, stage: Stage::Idle, held: None }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -151,10 +125,29 @@ impl GridPreview {
         self.attempted_source.is_some() && !self.active()
     }
 
-    pub(super) fn clear(&mut self, cx: &mut App) {
+    pub(super) fn release_hold(&mut self, cx: &mut App) {
+        if let Some(old) = self.held.take() { old.picture.retire(cx); }
+    }
+
+    pub(super) fn holding(&self) -> bool { self.held.is_some() }
+
+    pub(super) fn retarget(&mut self, keep: bool, cx: &mut App) {
+        if !keep { self.release_hold(cx); }
+        if keep && let Some(source) = self.attempted_source {
+            let visible = self.picture().filter(|p| p.started.get().is_some())
+                .or_else(|| self.still.as_ref().filter(|p| p.started.get().is_some())).cloned();
+            if let Some(picture) = visible {
+                self.release_hold(cx);
+                picture.tick.take();
+                self.held = Some(Held { source, picture });
+            }
+        }
         self.attempted_source = None;
-        self.stop(cx);
-        if let Some(still) = self.still.take() { still.retire(cx); }
+        let playing = std::mem::replace(&mut self.stage, Stage::Idle);
+        let animation = if let Stage::Playing(pic) = playing { Some(pic) } else { None };
+        for picture in animation.into_iter().chain(self.still.take()) {
+            if !self.held.as_ref().is_some_and(|h| Rc::ptr_eq(&h.picture, &picture)) { picture.retire(cx); }
+        }
     }
 
     fn stop(&mut self, cx: &mut App) {
@@ -195,7 +188,7 @@ impl GridPreview {
         self.still.as_ref()
     }
 
-    pub(super) fn element(&self, p: &Palette, cx: &Context<Preview>) -> Option<AnyElement> {
+    fn element(&self, p: &Palette, thumb: Option<Arc<RenderImage>>, cx: &Context<Preview>) -> Option<AnyElement> {
         if !self.active() { return None; }
         let visual = if let Some(picture) = self.picture() {
             let (pane, seq) = (self.pane, self.seq);
@@ -243,18 +236,38 @@ impl GridPreview {
             )
             .size_full()
             .into_any_element()
+        } else if let Some(old) = &self.held {
+            let image = old.picture.frames.image.clone();
+            let index = old.picture.last_frame.get();
+            canvas(|_, _, _| {}, move |bounds, _, window, _| {
+                let fit = ObjectFit::Contain.get_bounds(bounds, image.size(index));
+                let _ = window.paint_image(bounds, fit, Default::default(), image, index, false);
+            }).size_full().into_any_element()
+        } else if let Some(image) = thumb {
+            img(image).size_full().object_fit(ObjectFit::Contain).into_any_element()
         } else {
-            div().text_sm().text_color(p.text_secondary).child(t!("Yükleniyor…")).into_any_element()
+            Icon::new(icons::icon_for(Category::Video)).size(px(64.)).text_color(p.text_tertiary).into_any_element()
         };
         Some(div().size_full().flex().items_center().justify_center().overflow_hidden().rounded(theme::RADIUS).bg(p.hover).child(visual).into_any_element())
     }
 }
 
 impl Preview {
+    pub(super) fn grid_element(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.grid.active() { return None; }
+        let thumb = if self.grid.picture().is_none() && !self.grid.holding() {
+            self.target.clone().and_then(|(path, entry)| self.thumb_or_hold(path.parent()?, &entry, PREVIEW_PX, cx))
+        } else { None };
+        self.grid.element(p, thumb, cx)
+    }
+
     pub fn set_grid_source(&mut self, tab: Option<EntityId>, active: bool, cx: &mut Context<Self>) {
         let source = Source::for_pane(tab, cx.global::<Settings>(), self.is_hidden(), active)
             .filter(|_| !self.large && self.pair.is_none() && !self.in_archive)
             .filter(|_| self.target.as_ref().is_some_and(|(path, e)| !e.is_dir() && !e.is_cloud_placeholder() && provider::candidate(path)));
+        if self.grid.held.as_ref().is_some_and(|held| !source.is_some_and(|s| s.tab == held.source.tab && s.epoch == held.source.epoch)) {
+            self.grid.release_hold(cx);
+        }
         if self.grid.attempted_source == source {
             return;
         }
@@ -263,8 +276,8 @@ impl Preview {
             self.grid.stop(cx);
             self.grid.attempted_source = source;
             if !new.animated && self.grid.still.is_some() { return; }
-        } else {
-            self.grid.clear(cx);
+        } else if self.grid.attempted_source.is_some() {
+            self.grid.retarget(false, cx);
         }
         let Some(source) = source else { return };
         let Some((path, _)) = &self.target else { return };
@@ -272,28 +285,58 @@ impl Preview {
         self._autoplay_task = None;
         self.stop_player();
         self.hide_host();
-        self.last_thumb = None;
         let pane = self.grid.pane;
         self.grid.start(source, |seq, cancelled| {
             preview_trace::grid(pane, seq, "selected");
             let mut deadline = Instant::now() + FIRST;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let selected = Instant::now();
+                let lookup = path.clone();
+                let probe = cx.background_executor().spawn(async move { provider::cached(&lookup, source.animated) });
+                if let Either::Left((Some((frames, complete)), _)) = select(probe, cx.background_executor().timer(FIRST)).await {
+                    let accepted = this.update(cx, |pv, cx| {
+                        let settings = cx.global::<Settings>();
+                        if !settings.gridthumb_preview || (source.animated && !settings.gridthumb_animated)
+                            || !pv.grid.finish(seq, provider::epoch(), Some(frames), deadline)
+                        {
+                            return false;
+                        }
+                        if complete && matches!(pv.grid.stage, Stage::Loading { .. }) { pv.grid.stage = Stage::Idle; }
+                        pv.grid.release_hold(cx);
+                        preview_trace::grid(pane, seq, if complete { "memory_hit" } else { "memory_poster" });
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(accepted, Ok(true)) || complete { return; }
+                }
+                cx.background_executor().timer(Duration::from_millis(100).saturating_sub(selected.elapsed())).await;
+                if cancelled.load(Ordering::Acquire) || provider::epoch() != source.epoch { return; }
+                preview_trace::grid(pane, seq, "debounced");
                 // One sender has its own reserved slot, plus one queued slot for the JPEG and the sequence.
                 let (mut tx, mut rx) = mpsc::channel(1);
+                // Pause time belongs to this selection. A heartbeat must not
+                // occupy either slot reserved for a decoded image.
+                let paused = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let credit = paused.clone();
                 let _load = cx.background_executor().spawn(async move {
                     provider::load(&path, pane, seq, &cancelled, source.animated, |output| {
                         if cancelled.load(Ordering::Acquire) { return false; }
                         match output {
-                            provider::Output::SourceChanged => tx.try_send(Update::SourceChanged).is_ok(),
-                            image => Frames::prepare(image, &cancelled).is_some_and(|frames| tx.try_send(Update::Decoded(frames)).is_ok()),
+                            Update::Paused(delay) => {
+                                credit.fetch_add(delay.as_nanos() as u64, Ordering::Relaxed);
+                                true
+                            }
+                            update => tx.try_send(update).is_ok(),
                         }
                     });
                 });
                 let mut upgrading = false;
                 loop {
                     let timer = cx.background_executor().timer(deadline.saturating_duration_since(Instant::now()));
-                    let update = match select(timer, rx.next()).await {
+                    let event = select(timer, rx.next()).await;
+                    deadline += Duration::from_nanos(paused.swap(0, Ordering::Relaxed));
+                    let update = match event {
+                        Either::Left(_) if Instant::now() < deadline => continue,
                         Either::Right((frames, _)) if Instant::now() < deadline => frames,
                         _ => {
                             preview_trace::grid(pane, seq, if upgrading { "animation_timeout" } else { "timeout" });
@@ -303,6 +346,7 @@ impl Preview {
                     let (frames, invalidated) = match update {
                         Some(Update::Decoded(image)) => (Some(image), false),
                         Some(Update::SourceChanged) => (None, true),
+                        Some(Update::Paused(_)) => unreachable!(),
                         None => (None, false),
                     };
                     let jpeg = frames.as_ref().is_some_and(|frames| frames.image.frame_count() == 1);
@@ -314,6 +358,7 @@ impl Preview {
                         {
                             return false;
                         }
+                        pv.grid.release_hold(cx);
                         if invalidated && let Some(old) = pv.grid.still.take() {
                             old.retire(cx);
                             preview_trace::grid(pane, seq, "source_changed");

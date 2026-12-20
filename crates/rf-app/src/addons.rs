@@ -1027,7 +1027,7 @@ mod tests {
         let preview = |seq| {
             let mut height = None;
             grid::load(&video, pane, seq, &AtomicBool::new(false), false, |output| {
-                if let grid::Output::Still(image) = output { height = Some(image.height()); }
+                if let grid::Update::Decoded(frames) = output { height = Some(frames.image.size(0).height.0); }
                 false
             });
             height
