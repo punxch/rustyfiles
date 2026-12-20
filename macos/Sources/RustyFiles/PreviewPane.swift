@@ -16,6 +16,11 @@ final class PreviewPane: FlippedView {
 
     private let visualBox = FlippedView()
     private let grid = GridPreviewView()
+    private weak var gridTab: BrowserTab?
+    func showingTab(_ tab: BrowserTab) {
+        if gridTab !== tab && gridItem != nil { show(nil) }
+        gridTab = tab
+    }
     func setGridActive(_ active: Bool) { grid.active = active }
     private var quickLook: QLPreviewView?
     private let iconView = NSImageView()
@@ -169,7 +174,8 @@ final class PreviewPane: FlippedView {
         guard force || url != shown || url == nil || gridItem?.modifiedMs != item?.modifiedMs ||
             gridItem?.size != item?.size || gridItem?.createdMs != item?.createdMs else { return }
         rememberPlace()
-        grid.clear()
+        let keepGrid = !force && gridItem != nil && item != nil && shown != url
+        if url == nil || item == nil { grid.clear() }
         gridItem = item
         shown = url
         generation += 1
@@ -189,7 +195,7 @@ final class PreviewPane: FlippedView {
             quickLook?.previewItem = nil
             quickLook?.isHidden = true
             iconView.isHidden = true
-            grid.show { [weak self] pane, interim in
+            grid.show(holdingPrevious: keepGrid) { [weak self] pane, interim in
                 let image = try await PreviewProviderClient.shared.preview(url, pane: pane) { [weak self] jpeg in
                     guard self?.generation == gen else { throw CancellationError() }
                     try interim(jpeg)

@@ -2,7 +2,27 @@
 
 See the [acceptance record](ACCEPTANCE.md) for the Windows and Mac results, known failures, and deferred checks.
 
+## Test the shared queue
+
+Use a separate RustyFiles test profile and matching builds of Gridthumb and its desktop panel. Enable the preview pane and the Gridthumb add-on. The host discovers the service in the current user's Gridthumb directory under LocalAppData on Windows or Library/Caches on macOS. For an isolated run, give both processes the same private `GRIDTHUMB_RUNTIME_DIR`. Never log the contents of `service-v1.json`.
+
+1. With Yazi closed, start the panel and select a video in RustyFiles. Check that the service is online and the history shows RustyFiles.
+2. Pause scheduling, start Yazi and select a different video in each app. After more than eight seconds both should still be queued. Change the selection in RustyFiles and verify only its old ticket is withdrawn.
+3. Disable intake from the tray and resume. Existing jobs should finish, new jobs should be refused. Re-enable intake and verify a cold JPEG followed by an animation counts as one completed preview.
+4. Restart the service. Verify a new selection uses the new process. Quit from the tray and check that RustyFiles does not launch a private renderer to bypass the stop.
+5. Try starting `gridthumb serve` first. Opening the panel should preserve its PID and history. Without a shared service a fresh RustyFiles process can still launch its private HTTP add-on. It switches on the next selection after the shared service appears.
+
 The Windows and macOS clients share [protocol fixtures](v1.json). `invalidReady` contains changes to merge into `ready.result`, including nested artifact fields. Static mode accepts final JPEGs only. Auto mode accepts an interim JPEG followed by a timed AVIF sequence, or a cached sequence directly.
+
+## Test persistent previews
+
+On macOS, follow the [AppKit checks](../../macos/GridAnimation.md). Both clients consult memory before waiting or submitting a preview. With a complete hit, the panel's service counters should stay unchanged.
+
+Use a fresh, private `GRIDTHUMB_RUNTIME_DIR` for the service and both hosts. Enable animation, preview one sample, then another, then the first again. On Windows with `RUSTYFILES_PREVIEW_TRACE=1`, the first animated preview should show `frames_decode`. If both animations fit in memory, selecting the first again should show `memory_hit` and `animation_start` without `debounced`, `submit` or `frames_decode` for that selection. A `memory_poster` means only the still was available and the pane is waiting for motion. With animation off, expect `memory_hit` followed by `paint`.
+
+Try both the right and bottom preview panes. A switch between videos holds the last painted frame for up to 300 ms. A slower request should show the new video's native thumbnail or icon until the grid arrives. Switching to a document, changing tabs or replacing the video at the same path must not carry the grid over. In the desktop panel save a new disk and frame budget. Exit both programs and reopen the same source. Expect `animation_hit` followed by one fresh decode, with the settings unchanged.
+
+Clear the test cache from the panel. Check that the current picture stays visible, the persistent entry count falls to zero, and reselecting the source regenerates its preview. Use an updated provider binary when testing the private HTTP fallback. Its startup message requests `persistentCache`.
 
 ## Prepare local media
 

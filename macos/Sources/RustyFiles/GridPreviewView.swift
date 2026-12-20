@@ -9,12 +9,16 @@ final class GridPreviewView: NSImageView {
     private var displayed = false
     private var request: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
+    private var hold: Task<Void, Never>?
     private static let log = Logger(subsystem: "rustyfiles", category: "gridthumb")
 
     var active = true {
         didSet {
             guard active != oldValue else { return }
-            if active { start() } else { stop() }
+            if active { start() } else {
+                stop()
+                if hold != nil { showPlaceholder() }
+            }
         }
     }
 
@@ -27,17 +31,39 @@ final class GridPreviewView: NSImageView {
 
     func clear() {
         stop()
+        endHold()
         pending = nil
         displayed = false
         image = nil
         isHidden = true
     }
 
-    func show(load: @escaping Load, fallback: @escaping @MainActor () -> Void) {
-        clear()
+    private func endHold() {
+        hold?.cancel()
+        hold = nil
+    }
+
+    private func showPlaceholder() {
+        endHold()
+        image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
+    }
+
+    func show(holdingPrevious: Bool = false, load: @escaping Load, fallback: @escaping @MainActor () -> Void) {
+        stop()
         isHidden = false
         imageScaling = .scaleProportionallyUpOrDown
-        image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
+        if holdingPrevious && active && (displayed || hold != nil) {
+            // Rapid selection changes must not keep extending a stale frame's lifetime.
+            if hold == nil {
+                hold = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if !Task.isCancelled { self?.showPlaceholder() }
+                }
+            }
+        } else {
+            showPlaceholder()
+        }
+        displayed = false
         pending = (load, fallback)
         if active { start() }
     }
@@ -64,17 +90,23 @@ final class GridPreviewView: NSImageView {
 
     private func start() {
         guard let load = pending?.load else { return }
+        pane.paused = { [weak self] in
+            guard let self, self.request != nil else { return }
+            self.setDeadline(seconds: self.displayed ? 12 : 8)
+        }
         setDeadline(seconds: 8)
         request = Task { [weak self, pane] in
             do {
-                try await Task.sleep(for: .milliseconds(100))
+                try Task.checkCancellation()
                 let result = try await load(pane) { [weak self] jpeg in
                     try Task.checkCancellation()
+                    self?.endHold()
                     self?.image = NSImage(cgImage: jpeg, size: .zero)
                     self?.displayed = true
                     self?.setDeadline(seconds: 12)
                 }
                 try Task.checkCancellation()
+                self?.endHold()
                 self?.deadline?.cancel()
                 self?.displayed = true
                 switch result {
@@ -98,6 +130,7 @@ final class GridPreviewView: NSImageView {
     }
 
     deinit {
+        hold?.cancel()
         request?.cancel()
         deadline?.cancel()
     }

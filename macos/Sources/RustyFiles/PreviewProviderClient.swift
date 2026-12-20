@@ -6,6 +6,7 @@ typealias GridInterim = @MainActor (CGImage) throws -> Void
 
 @MainActor
 final class GridPane {
+    var paused: (() -> Void)?
     private let id = UUID().uuidString
     private var seq = 0
 
@@ -29,8 +30,10 @@ final class PreviewProviderClient {
     static let shared = PreviewProviderClient { Addons.program("gridthumb") }
     private let locate: @Sendable () -> URL?
     private var launch: Task<GridSession, Error>?
+    private weak var connected: GridSession?
     private var stopping: Task<Void, Never>?
     private var epoch = 0
+    private var desktop: GridEndpoint?
 
     init(locate: @escaping @Sendable () -> URL?) { self.locate = locate }
 
@@ -39,6 +42,7 @@ final class PreviewProviderClient {
     @discardableResult
     func stop() -> Task<Void, Never> {
         epoch += 1
+        connected = nil
         if let launch {
             self.launch = nil
             launch.cancel()
@@ -52,19 +56,29 @@ final class PreviewProviderClient {
 
     private func connect() async throws -> GridSession {
         try Task.checkCancellation()
+        let before = epoch
+        let found = try await Task.detached(priority: .userInitiated) { try GridEndpoint.discover() }.value
+        guard before == epoch else { throw CancellationError() }
+        if found != desktop {
+            stop()
+            // A desktop quit must not bring up an independent renderer.
+            guard let found else { throw GridFailure.unavailable }
+            desktop = found
+        }
         let current = epoch
         if launch == nil {
             launch = Task.detached(priority: .userInitiated) { [locate, stopping] in
                 await stopping?.value
                 try Task.checkCancellation()
                 guard let program = locate() else { throw GridFailure.unavailable }
-                return try await GridSession.start(program)
+                return try await GridSession.start(program, desktop: found)
             }
         }
         guard let launch else { throw GridFailure.unavailable }
         do {
             let session = try await launch.value
             guard epoch == current else { throw CancellationError() }
+            connected = session
             return session
         } catch {
             if epoch == current {
@@ -77,22 +91,43 @@ final class PreviewProviderClient {
 
     func preview(_ url: URL, pane: GridPane, interim: @escaping GridInterim) async throws -> GridPresentation {
         let startingEpoch = epoch
-        guard let source = await Task.detached(operation: { GridSource(url) }).value else { throw GridFailure.unavailable }
+        let selected = ContinuousClock.now
+        let animate = AppSettings.gridAnimation
+        let (source, hit) = try await Task.detached(priority: .userInitiated) { [connected, desktop] () throws -> (GridSource, GridFrameCache.Hit?) in
+            guard let source = GridSource(url) else { throw GridFailure.unavailable }
+            guard let connected, connected.running,
+                  let hit = connected.cached(url, source: source, animate: animate),
+                  try GridEndpoint.discover() == desktop else { return (source, nil) }
+            return (source, hit)
+        }.value
+        try Task.checkCancellation()
+        guard epoch == startingEpoch else { throw CancellationError() }
+        let hasPoster: Bool
+        switch hit {
+        case .ready(let image): return image
+        case .poster(let jpeg):
+            try interim(jpeg)
+            hasPoster = true
+        case nil: hasPoster = false
+        }
+        try await Task.sleep(until: selected.advanced(by: .milliseconds(100)), clock: .continuous)
         guard epoch == startingEpoch else { throw CancellationError() }
         for attempt in 0...1 {
             let session = try await connect()
             let current = epoch
             var canReconnect = attempt == 0
             do {
-                let mode: GridRPC.Mode = AppSettings.gridAnimation ? session.mode : .still
+                let mode: GridRPC.Mode = animate ? session.mode : .still
                 let image = try await pane.load(mode) { request in
                     guard current == self.epoch else { throw CancellationError() }
                     if request.mode != mode { canReconnect = false }
-                    return try await session.preview(url, source: source, request: request) { image in
+                    return try await session.preview(url, source: source, request: request, paused: {
+                        if !Task.isCancelled && current == self.epoch { pane.paused?() }
+                    }) { image in
                         try Task.checkCancellation()
                         guard current == self.epoch, session.running else { throw GridFailure.unavailable }
                         canReconnect = false
-                        try interim(image)
+                        if !hasPoster { try interim(image) }
                     }
                 }
                 try Task.checkCancellation()
@@ -116,17 +151,52 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private struct GridEndpoint: Decodable, Equatable, Sendable {
+    let protocolMajor: Int
+    let port: UInt16
+    let token: String
+
+    static var directory: URL {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["GRIDTHUMB_RUNTIME_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Gridthumb")
+    }
+
+    static func discover() throws -> Self? {
+        let base = directory
+        let fd = GridRPC.openFile("service-v1.json", in: base, flags: O_RDONLY)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw GridFailure.unavailable
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_mode & 0o077 == 0, info.st_size > 0, info.st_size <= 4096,
+              let bytes = try file.read(upToCount: 4096) else { throw GridFailure.invalidResponse }
+        let endpoint = try JSONDecoder().decode(Self.self, from: bytes)
+        guard endpoint.protocolMajor == 1, endpoint.port > 0, endpoint.token.utf8.count == 64,
+              endpoint.token.allSatisfy(\.isHexDigit) else { throw GridFailure.incompatible }
+        return endpoint
+    }
+}
+
 private final class GridSession: @unchecked Sendable {
-    private let process: Process
+    private let process: Process?
     private let input: FileHandle
     private let endpoint: URL
     private let token: String
     private let directory: URL
     private let http: URLSession
+    private let frames = GridFrameCache(settings: GridEndpoint.directory.appendingPathComponent("cache-v1.json"))
     private(set) var mode: GridRPC.Mode = .still
-    var running: Bool { process.isRunning }
+    var running: Bool { process?.isRunning ?? true }
 
-    private init(process: Process, input: FileHandle, endpoint: URL, token: String, directory: URL) {
+    func cached(_ url: URL, source: GridSource, animate: Bool) -> GridFrameCache.Hit? {
+        frames.lookup(url, source: source, mode: animate ? mode : .still)
+    }
+
+    private init(process: Process?, input: FileHandle, endpoint: URL, token: String, directory: URL) {
         self.process = process
         self.input = input
         self.endpoint = endpoint
@@ -166,9 +236,31 @@ private final class GridSession: @unchecked Sendable {
         return dir
     }
 
-    static func start(_ program: URL) async throws -> GridSession {
+    static func start(_ program: URL, desktop: GridEndpoint?) async throws -> GridSession {
         let secret = randomHex(bytes: 32), session = randomHex(bytes: 16)
         let directory = try cache(for: session)
+        if let desktop {
+            do {
+                let fd = Darwin.open(directory.appendingPathComponent(".client").path,
+                                     O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw GridFailure.unavailable }
+                let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw GridFailure.unavailable }
+                let endpoint = try GridRPC.Hello(protocolMajor: 1, session: session, port: desktop.port).endpoint(for: session)
+                let service = GridSession(process: nil, input: lease, endpoint: endpoint, token: secret, directory: directory)
+                struct Registration: Decodable { let session: String; let protocolMajor: Int }
+                let reply: Registration = try await service.call("session.open", [
+                    "token": secret, "session": session, "cacheDir": directory.path, "protocolMajor": 1
+                ], registration: desktop.token)
+                guard reply.protocolMajor == 1, reply.session == session else { throw GridFailure.invalidResponse }
+                let caps: GridRPC.Capabilities = try await service.call("capabilities", ["protocolMajor": 1])
+                service.mode = try caps.check(allowAnimation: true)
+                return service
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }
         let process = Process(), input = Pipe(), output = Pipe(), diagnostics = Pipe()
         process.executableURL = program
         process.arguments = ["serve", "--transport", "http"]
@@ -178,7 +270,7 @@ private final class GridSession: @unchecked Sendable {
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         do {
             var body = try JSONSerialization.data(withJSONObject: [
-                "token": secret, "session": session, "cacheDir": directory.path, "protocolMajor": 1
+                "token": secret, "session": session, "cacheDir": directory.path, "protocolMajor": 1, "persistentCache": true
             ])
             body.append(10)
             // Write before spawn so a child exiting immediately cannot raise SIGPIPE in the host.
@@ -234,21 +326,24 @@ private final class GridSession: @unchecked Sendable {
         Self.shutdown(process, input: input, directory: directory)
     }
 
-    private static func shutdown(_ process: Process, input: FileHandle, directory: URL) {
+    private static func shutdown(_ process: Process?, input: FileHandle, directory: URL) {
         try? input.close()
-        for _ in 0..<100 where process.isRunning { Thread.sleep(forTimeInterval: 0.01) }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+        if let process {
+            for _ in 0..<100 where process.isRunning { Thread.sleep(forTimeInterval: 0.01) }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+        }
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func call<Value: Decodable>(_ method: String, _ params: [String: Any], timeout: TimeInterval = 2) async throws -> Value {
+    private func call<Value: Decodable>(_ method: String, _ params: [String: Any], timeout: TimeInterval = 2,
+                                         registration: String? = nil) async throws -> Value {
         try Task.checkCancellation()
         guard running else { throw GridFailure.unavailable }
         let id = UUID().uuidString
         var request = URLRequest(url: endpoint, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params])
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(registration ?? token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("close", forHTTPHeaderField: "Connection")
         let (bytes, response) = try await http.bytes(for: request)
@@ -266,8 +361,9 @@ private final class GridSession: @unchecked Sendable {
     }
 
     func preview(_ url: URL, source: GridSource, request: GridRPC.Subscription,
-                 interim: GridInterim) async throws -> GridPresentation {
+                 paused: @MainActor () -> Void, interim: GridInterim) async throws -> GridPresentation {
         try Task.checkCancellation()
+        let generation = frames.generation()
         defer {
             Task.detached { [self] in
                 let _: GridRPC.Cancelled? = try? await call("preview.cancel", request.params)
@@ -279,6 +375,7 @@ private final class GridSession: @unchecked Sendable {
         var displayed = false
         while true {
             let status: GridRPC.Status = try await call("preview.wait", request.wait(after: revision))
+            if process == nil && status.paused == true && !status.final { await paused() }
             if let artifact = try status.result(for: request, after: revision) {
                 try Task.checkCancellation()
                 let image: GridPresentation
@@ -291,6 +388,8 @@ private final class GridSession: @unchecked Sendable {
                     throw error
                 }
                 guard GridSource(url) == source else { throw GridFailure.sourceChanged }
+                try Task.checkCancellation()
+                frames.store(image, for: url, source: source, generation: generation)
                 if status.final { return image }
                 guard !displayed, case .still(let jpeg) = image else { throw GridFailure.invalidResponse }
                 try await interim(jpeg)

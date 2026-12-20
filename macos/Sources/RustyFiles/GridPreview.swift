@@ -117,6 +117,7 @@ enum GridRPC {
         let rev: Int
         let state: String
         let final: Bool
+        let paused: Bool?
         let artifact: Artifact?
         let reason: String?
 

@@ -1,5 +1,15 @@
 # Check animated video grids on macOS
 
+## Memory hits and transitions
+
+Run the client and service from the same user account. For isolated tests set `GRIDTHUMB_RUNTIME_DIR` to a private test directory. Let two videos finish loading. Stop intake in the Gridthumb panel and alternate between the videos. Each warm selection should show the correct grid without adding a job. Repeat with animation off. Re-enable intake before testing a cold selection.
+
+An exact memory hit reuses the decoded images without allocating a ticket. On a miss the last video frame can stay visible for 300 ms while the new selection settles. The old frame must disappear when switching tabs, hiding the pane, opening a non-video or replacing the file at its original path. Clear the cache in the panel and verify that the next selection generates a new preview.
+
+The tests below cover both the cache and the AppKit view. Set `RF_GRID_TEST_PROGRAM` to a real Gridthumb executable and leave `GRID_MOCK_CASE` unset to run `testWarmSelectionDoesNotSubmitAnotherTicket`.
+
+## Build and exercise the preview
+
 Use a macOS 26 test account with the Rust, Swift, and Node tools on the path.
 Start in the RustyFiles checkout with the matching M0 video, JPEG, and AVIF in the paths below.
 The AVIF must be the 852 by 480 motion sample with 30 distinct frames.

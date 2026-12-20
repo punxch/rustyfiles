@@ -736,6 +736,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// Shows `t` in its list `l`.
     private func show(_ t: BrowserTab, in l: FileListController) {
+        l.previewPane.showingTab(t)
         if t.isSettings {
             l.showSettings()
         } else if t.isHome {

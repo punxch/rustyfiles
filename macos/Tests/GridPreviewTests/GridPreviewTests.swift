@@ -144,6 +144,95 @@ final class GridPreviewTests: XCTestCase {
         XCTAssertThrowsError(try item.read(in: dir))
     }
 
+    func testGridCacheSeparatesStaticAndMotionAndHonorsClear() throws {
+        let root = try temporaryFolder()
+        let file = root.appendingPathComponent("same.mov")
+        let settings = root.appendingPathComponent("cache-v1.json")
+        try Data([1]).write(to: file)
+        let source = try XCTUnwrap(GridSource(file))
+        let cache = GridFrameCache(settings: settings)
+        let generation = cache.generation()
+        let jpeg = try frame()
+        cache.store(.still(jpeg), for: file, source: source, generation: generation)
+        guard case .poster(let poster) = cache.lookup(file, source: source, mode: .auto) else {
+            return XCTFail("A still should be available until the animation arrives")
+        }
+        XCTAssertTrue(poster === jpeg)
+        let movie = try GridAnimation(width: 8, height: 8) { _ in try frame() }
+        cache.store(.animation(movie), for: file, source: source, generation: generation)
+        guard case .ready(.animation(let hit)) = cache.lookup(file, source: source, mode: .auto),
+              case .ready(.still(let still)) = cache.lookup(file, source: source, mode: .still)
+        else { return XCTFail("Wrong mode on repeat") }
+        XCTAssertTrue(hit.frames[0] === movie.frames[0])
+        XCTAssertTrue(still === jpeg)
+        try Data([2]).write(to: file, options: .atomic)
+        XCTAssertNil(cache.lookup(file, source: try XCTUnwrap(GridSource(file)), mode: .auto))
+        try json(["epoch": 0, "frames_mb": 0]).write(to: settings, options: .atomic)
+        guard case .poster = cache.lookup(file, source: source, mode: .auto) else {
+            return XCTFail("Disabling frames should retain the still")
+        }
+        try json(["epoch": 1, "frames_mb": 128]).write(to: settings, options: .atomic)
+        cache.store(.animation(movie), for: file, source: source, generation: generation)
+        XCTAssertNil(cache.lookup(file, source: source, mode: .auto))
+    }
+
+    @MainActor
+    func testVideoSwitchHoldsOnlyUntilNewImageOrTimeout() async throws {
+        let view = GridPreviewView()
+        let first = try frame()
+        let next = try XCTUnwrap(first.cropping(to: CGRect(x: 0, y: 0, width: 4, height: 4)))
+        let fallback: @MainActor () -> Void = { XCTFail("Unexpected fallback") }
+        func waitForWidth(_ width: Int) async throws {
+            for _ in 0..<100 {
+                if view.image?.representations.first?.pixelsWide == width { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTFail("No new image")
+        }
+        view.show(load: { _, _ in .still(first) }, fallback: fallback)
+        try await waitForWidth(8)
+        let previous = try XCTUnwrap(view.image)
+        view.show(holdingPrevious: true, load: { _, _ in .still(next) }, fallback: fallback)
+        XCTAssertTrue(view.image === previous)
+        try await waitForWidth(4)
+        let replacement = try XCTUnwrap(view.image)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(view.image === replacement, "The old timer must not replace the current image")
+        view.show(holdingPrevious: true, load: { _, _ in
+            try await Task.sleep(for: .seconds(4))
+            return .still(first)
+        }, fallback: fallback)
+        XCTAssertTrue(view.image === replacement)
+        for _ in 0..<100 {
+            if view.image !== replacement { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(view.image === replacement)
+        view.clear()
+        XCTAssertNil(view.image)
+    }
+
+    @MainActor
+    func testWarmSelectionDoesNotSubmitAnotherTicket() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let program = env["RF_GRID_TEST_PROGRAM"], let video = env["RF_GRID_TEST_VIDEO"],
+              env["GRID_MOCK_CASE"] == nil else { throw XCTSkip("Requires a working preview service.") }
+        let client = PreviewProviderClient { URL(fileURLWithPath: program) }
+        let pane = GridPane(), file = URL(fileURLWithPath: video)
+        defer { client.stop() }
+        let first = try await client.preview(file, pane: pane) { _ in }
+        let second = try await client.preview(file, pane: pane) { _ in XCTFail("A complete hit needs no upgrade") }
+        switch (first, second) {
+        case (.still(let a), .still(let b)): XCTAssertTrue(a === b)
+        case (.animation(let a), .animation(let b)): XCTAssertTrue(a.frames[0] === b.frames[0])
+        default: XCTFail("A warm selection changed format")
+        }
+        _ = try await pane.load(.still) { request in
+            XCTAssertEqual(request.seq, 2, "A memory hit must not spend a ticket")
+            return first
+        }
+    }
+
     @MainActor
     func testLateImageCannotReplaceReselectedFile() async throws {
         let view = GridPreviewView()
