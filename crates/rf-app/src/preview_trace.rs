@@ -97,6 +97,7 @@ pub fn process_facts(_what: &str) {}
 #[derive(Default)]
 pub struct PaneTrace {
     seq: u32,
+    layout: std::rc::Rc<std::cell::RefCell<Option<Vec<(i32, i32)>>>>,
     selected_at: Option<Instant>,
     cpu_at_select: Option<(u64, u64)>,
     asked: bool,
@@ -110,11 +111,33 @@ impl PaneTrace {
             return;
         }
         self.seq += 1;
+        self.layout = Default::default();
         self.selected_at = Some(Instant::now());
         self.cpu_at_select = cpu_times();
         self.asked = false;
         self.shown = false;
         mark(&format!("pane #{} selected: .{ext}, {} KB", self.seq, size / 1024));
+    }
+
+    pub fn details(&self, event: &'static str) {
+        if on() { mark(&format!("pane #{} details {event}", self.seq)); }
+    }
+
+    /// Only trace changes in geometry. Animation frames often have identical bounds.
+    pub fn track_layout(&self, element: gpui::Div, position: &'static str) -> gpui::Div {
+        if !on() { return element; }
+        let seq = self.seq;
+        let last = self.layout.clone();
+        element.on_children_prepainted(move |bounds, _, _| {
+            let shape: Vec<_> = bounds.iter().take(5).map(|b| {
+                (f32::from(b.origin.x).round() as i32, f32::from(b.origin.y).round() as i32)
+            }).collect();
+            let mut previous = last.borrow_mut();
+            if previous.as_ref() != Some(&shape) {
+                mark(&format!("pane #{seq} layout {position} {shape:?}"));
+                *previous = Some(shape);
+            }
+        })
     }
 
     /// The pane asked the cache for the picture (the first render that wanted one).

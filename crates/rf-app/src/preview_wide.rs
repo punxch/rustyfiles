@@ -1,22 +1,20 @@
 //! The preview pane laid out for a wide and low box: the pane under the file list (setting `preview_position` = bottom).
 //!
-//! The pane at the right is a tall column (picture, name, text, properties, hash). Here the same things stand side by side:
-//! the picture or icon at the left, the name and the properties in columns beside it, a text / archive / shortcut block
-//! after them when the file has one, and the hash action in a column at the right (or under the properties when the pane
-//! is not wide enough for a column). A video's player bar stands under its picture. What goes where, and how many columns the
-//! properties get, is decided by the pure rules in `rf_core::previewpane`; this file only draws them.
+//! The left box fits either a picture, a document or a text block. Its width depends only on
+//! the pane size, so the name and the property columns stay put while the selection changes.
+//! A file with both a picture and a text block keeps its second view below the properties.
 //!
 //! This is a child module of `preview` (see the `#[path]` line there): it uses the pane's own state, so a video, a Windows
 //! preview handler, the text and the properties behave exactly as at the right.
 
 use super::*;
-use rf_core::previewpane::{self as pp, VisualKind};
+use rf_core::previewpane as pp;
 
 impl Preview {
     /// The pane for a box `size` = (width, height) in logical pixels (its top border is already taken off the height).
     pub(super) fn render_wide(&mut self, path: PathBuf, e: Entry, size: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
-        let cat = icons::category(&e);
+        let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
@@ -29,21 +27,10 @@ impl Preview {
         }
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
 
-        let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
-        let has_extra = self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
-        let has_block = text.is_some() || has_extra;
-        let kind = if has_block {
-            VisualKind::Compact
-        } else if grid.is_some() || handler || (playable && video) {
-            VisualKind::Wide
-        } else if playable {
-            // audio: the player bar stands under the picture and needs a box wide enough for it
-            VisualKind::Audio
-        } else {
-            VisualKind::Picture
-        };
+        let mut block = self.content_block(&path, &e, &p, window, cx);
+        let primary = block.take_if(|_| !icons::has_thumbnail(&e) && !icons::has_own_icon(&e));
         let hash_el = self.wide_hash(&path, &e, &p, cx);
-        let mut inner = pp::inner(size.0, size.1, kind);
+        let mut inner = pp::inner(size.0, size.1, pp::VisualKind::Wide);
         if hash_el.is_none() {
             // nothing for the actions column: its room goes to the properties
             if let Some(a) = inner.actions_w.take() {
@@ -57,7 +44,9 @@ impl Preview {
         // ---- the picture, and under it the player bar
         let bar_h = if playable { 36. + 8. } else { 0. };
         let (vw, vh) = (inner.visual_w, (inner.visual_h - bar_h).max(40.));
-        let visual: AnyElement = if let Some(grid) = grid {
+        let visual: AnyElement = if let Some(primary) = primary {
+            div().w(px(vw)).h(px(vh)).flex_shrink_0().child(primary).into_any_element()
+        } else if let Some(grid) = grid {
             div().w(px(vw)).h(px(vh)).flex_shrink_0().child(grid).into_any_element()
         } else if video_on {
             let me = cx.entity().downgrade();
@@ -127,29 +116,28 @@ impl Preview {
 
         // ---- the name and the properties in columns
         let rows = self.property_rows(&path, &e, cx);
-        // with a block of its own after them the properties keep to about half of the room, one or two columns
-        let info_w = pp::info_width(inner.props_w, has_block);
         // (a few pixels of safety in the width: the box is measured by arithmetic, not by the layout. The height counts the name, the
         // gaps of the stack and the button under the properties; a value that wraps still makes its column taller, and the box scrolls)
-        let plan = pp::property_plan((info_w - 4.).max(0.), pp::props_avail_h(inner.props_h, hash_under.is_some()), rows.len());
+        let plan = pp::property_plan((inner.props_w - 4.).max(0.), pp::props_avail_h(inner.props_h, hash_under.is_some()), rows.layout_count);
         let columns = plan.columns.iter().map(|r| {
+            let end = if r.end == rows.layout_count { rows.lines.len() } else { r.end };
             v_flex()
                 .w(px(plan.col_w))
                 .flex_shrink_0()
                 .gap(px(pp::PROP_GAP))
-                .children(rows[r.clone()].iter().map(|(k, v)| prop_row(&p, k, v.clone())))
+                .children(rows.lines[r.start..end].iter().map(|(k, v)| prop_row(&p, k, v.clone())))
         });
         // a name too long for its line is cut with an ellipsis; its whole is in a tooltip
         let full_name = SharedString::from(crate::rtl::display_text(&e.name));
-        let cut = pp::name_may_be_cut(e.name.chars().count(), if has_block { info_w } else { inner.props_w });
+        let cut = pp::name_may_be_cut(e.name.chars().count(), inner.props_w);
         let info = v_flex()
             .id("pv-wide-info")
+            .track_scroll(&self.scroll)
             .min_w_0()
             .h_full()
             .gap_1p5()
             .overflow_y_scroll()
-            .when(has_block, |d| d.w(px(info_w)).flex_shrink_0())
-            .when(!has_block, |d| d.flex_1())
+            .flex_1()
             .child(
                 div()
                     .id("pv-wide-name")
@@ -163,37 +151,9 @@ impl Preview {
                     .child(full_name.clone())
                     .when(cut, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(&full_name, cx))),
             )
-            .child(h_flex().gap(px(pp::PROP_COL_GAP)).items_start().children(columns))
+            .child(self.trace.track_layout(h_flex().gap(px(pp::PROP_COL_GAP)).items_start().children(columns), "bottom"))
+            .children(block.map(|body| div().w_full().h(px(inner.visual_h)).flex_shrink_0().child(body)))
             .children(hash_under);
-
-        // ---- a text / archive / shortcut block after the properties
-        let block: Option<AnyElement> = if let Some(text) = text {
-            Some(
-                div()
-                    .id("preview-text")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .rounded(theme::RADIUS_SM)
-                    .bg(p.tile_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .text_xs()
-                    .map(|d| match text {
-                        PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                        PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
-                            .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
-                    })
-                    .into_any_element(),
-            )
-        } else {
-            self.extra
-                .as_ref()
-                .filter(|(xp, _)| *xp == path)
-                .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, true)).into_any_element())
-        };
 
         // ---- the actions column at the right (wide panes only)
         let actions = inner.actions_w.zip(hash_side).map(|(w, el)| v_flex().id("pv-wide-actions").w(px(w)).flex_shrink_0().h_full().overflow_y_scroll().child(el));
@@ -207,7 +167,6 @@ impl Preview {
             .overflow_hidden()
             .child(visual_col)
             .child(info)
-            .children(block)
             .children(actions)
             .into_any_element()
     }

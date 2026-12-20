@@ -19,6 +19,8 @@ use crate::theme::{self, Palette};
 mod wide;
 #[path = "preview_grid.rs"]
 mod grid;
+#[path = "preview_details.rs"]
+mod details;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 const PREVIEW_PX: u32 = 384;
@@ -65,6 +67,7 @@ pub struct Preview {
     folder_size: Option<(PathBuf, Option<rf_win::foldersize::FolderSize>)>,
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
+    details: details::Details,
     _media_task: Option<Task<()>>,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
@@ -226,6 +229,13 @@ fn is_playable_entry(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>)
         && rf_win::preview_host::is_playable(path)
 }
 
+/// A dragged height applies to every file type. Before the first drag, fit
+/// a 16:9 picture between the two 12 px paddings without moving the title.
+fn preview_height(width: f32, stored: Option<f32>) -> f32 {
+    let default_h = ((width - 24.) * 9. / 16.).clamp(232., 420.);
+    rf_core::previewpane::stored_picture_height(stored, default_h)
+}
+
 fn is_text_like(e: &Entry) -> bool {
     // code and text by their kind, and every other type DirectLook knows as text (a `.conf`, a `.diff`, a `.csproj`): those showed
     // an icon here and their text there
@@ -330,6 +340,7 @@ impl Preview {
             spans: None,
             folder_size: None,
             media: None,
+            details: Default::default(),
             _media_task: None,
             size_cancel: Default::default(),
             images,
@@ -1063,8 +1074,41 @@ impl Preview {
         }
     }
 
+    /// Text and archive listings use the same slot as a picture in both orientations.
+    /// Keep the empty surface while reading so the type icon never flashes first.
+    fn content_block(&self, path: &Path, e: &Entry, p: &Palette, window: &mut Window, cx: &App) -> Option<AnyElement> {
+        let text = self.text.as_ref().filter(|(tp, _)| tp == path).map(|(_, t)| t);
+        if text.is_none() && self._task.is_none() {
+            if let Some((_, x)) = self.extra.as_ref().filter(|(xp, _)| xp == path) {
+                return Some(div().id("preview-extra").size_full().overflow_y_scroll().child(render_extra(p, x)).into_any_element());
+            }
+            return self._extra_task.as_ref().map(|_| div().size_full().bg(p.tile_bg).into_any_element());
+        }
+        let block = div()
+            .id("preview-text")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .rounded(theme::RADIUS_SM)
+            .bg(p.tile_bg)
+            .border_1()
+            .border_color(p.border)
+            .text_xs();
+        let Some(text) = text else { return Some(block.into_any_element()) };
+        let block = match text {
+            PreviewText::Markdown(doc) => doc.in_pane(block, window),
+            PreviewText::Plain(t) if is_table(e) => block.p_0().child(table_preview("pv-table", t, &e.ext, p)),
+            PreviewText::Plain(t) => {
+                let spans = self.spans.as_ref().filter(|(sp, _)| sp == path).map(|(_, s)| s.as_ref());
+                block.font_family("Cascadia Mono").text_color(p.text_secondary).child(code_text(t, spans, window, cx))
+            }
+        };
+        Some(block.into_any_element())
+    }
+
     /// The lines of the property block, in order (label, value): the same for the pane at the right and at the bottom.
-    fn property_rows(&self, path: &Path, e: &Entry, cx: &App) -> Vec<(&'static str, String)> {
+    fn property_rows(&self, path: &Path, e: &Entry, cx: &App) -> details::Rows {
+        if let Some(rows) = self.details.rows() { return rows; }
         // (on request and not asked for yet: no size line, the button below asks for it)
         let waits = cx.global::<crate::settings::Settings>().preview_folder_size_on_request && self.folder_size.as_ref().is_none_or(|(fp, _)| fp != path);
         let folder_size = if e.is_dir() && !crate::archive_view::is_browsable_path(path) && !waits {
@@ -1080,7 +1124,7 @@ impl Preview {
             None
         };
         let media = self.media.as_ref().filter(|(mp, _)| mp == path).map_or(&[][..], |(_, list)| list.as_slice());
-        item_property_rows(path, e, folder_size, media)
+        details::Rows::new(item_property_rows(path, e, folder_size, media))
     }
 
     /// The workspace tells the pane every frame where it sits: Some((w, h)) = at the bottom with that box, None = at the right.
@@ -1089,6 +1133,10 @@ impl Preview {
             self.wide = wide;
             cx.notify();
         }
+    }
+
+    fn matches_target(&self, path: &Path, revision: details::Revision) -> bool {
+        self.target.as_ref().is_some_and(|(p, e)| p == path && details::Revision::of(e) == revision)
     }
 
     /// Called by the workspace whenever the focused item may have changed.
@@ -1117,6 +1165,7 @@ impl Preview {
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
         }
+        self.hide_host();
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -1136,9 +1185,11 @@ impl Preview {
         self.stop_player();
         self._autoplay_task = None;
         self._task = None;
+        self.text = None;
         self.ts_video = None;
         self.spans = None;
         self.media = None;
+        self.details.reset();
         self._media_task = None;
         self.extra = None;
         self._extra_task = None;
@@ -1177,13 +1228,14 @@ impl Preview {
             };
             if let Some(work) = work {
                 let p = path.clone();
+                let revision = details::Revision::of(e);
                 self._extra_task = Some(cx.spawn(async move |this, cx| {
                     let r = work.await;
                     let _ = this.update(cx, |v, cx| {
-                        if let Some(x) = r {
-                            v.extra = Some((p, x));
-                            cx.notify();
-                        }
+                        if !v.matches_target(&p, revision) { return; }
+                        v.extra = r.map(|x| (p, x));
+                        v._extra_task = None;
+                        cx.notify();
                     });
                 }));
             }
@@ -1192,17 +1244,27 @@ impl Preview {
             // (an item inside an archive: from its copy, in `copy_arrived`)
             if is_rich(e) && !e.is_dir() && !e.is_cloud_placeholder() && !in_archive {
                 let p = path.clone();
-                let p2 = path.clone();
-                let work = cx.background_spawn(async move { rf_win::props::media_props(&p2) });
-                self._media_task = Some(cx.spawn(async move |this, cx| {
-                    let props = work.await;
-                    let _ = this.update(cx, |v, cx| {
-                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
+                let cached = if cfg!(windows) { self.details.select(path, e) } else { None };
+                if let Some(props) = cached {
+                    self.media = Some((p, props));
+                    self.trace.details("hit");
+                } else {
+                    self.trace.details("reserved");
+                    let p2 = path.clone();
+                    let revision = details::Revision::of(e);
+                    let work = cx.background_spawn(async move { rf_win::props::media_props(&p2) });
+                    self._media_task = Some(cx.spawn(async move |this, cx| {
+                        let props = work.await;
+                        let _ = this.update(cx, |v, cx| {
+                            let Some((tp, entry)) = &v.target else { return };
+                            if *tp != p || details::Revision::of(entry) != revision || props.is_empty() { return; }
+                            if cfg!(windows) { v.details.fill(tp, entry, &props); }
+                            v.trace.details("filled");
                             v.media = Some((p, props));
                             cx.notify();
-                        }
-                    });
-                }));
+                        });
+                    }));
+                }
             }
         }
         self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1235,6 +1297,7 @@ impl Preview {
             crate::settings::ThemePref::System => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
         };
         if let Some((path, e)) = &self.target {
+            let revision = details::Revision::of(e);
             if !e.is_dir() && e.ext.eq_ignore_ascii_case("ts") && e.size > 0 && !e.is_cloud_placeholder() && (!in_archive || e.size <= crate::archive_view::PREVIEW_EXTRACT_MAX) {
                 let path = path.clone();
                 let p2 = path.clone();
@@ -1253,6 +1316,8 @@ impl Preview {
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let (is_video, text, spans) = read.await;
                     let _ = this.update(cx, |v, cx| {
+                        if !v.matches_target(&path, revision) { return; }
+                        v._task = None;
                         v.ts_video = Some((path.clone(), is_video));
                         v.text = text.map(|t| (path.clone(), PreviewText::Plain(t.into())));
                         v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
@@ -1260,6 +1325,14 @@ impl Preview {
                     });
                 }));
             } else if !e.is_dir() && is_text_like(e) && e.size > 0 && !e.is_cloud_placeholder() && (!in_archive || e.size <= crate::archive_view::PREVIEW_EXTRACT_MAX) {
+                if !in_archive && let Some((text, spans)) = self.details.text(path, e, dark) {
+                    self.text = Some((path.clone(), text));
+                    self.spans = spans.map(|s| (path.clone(), s));
+                    self.trace.details("text_hit");
+                    cx.notify();
+                    return;
+                }
+                self.trace.details("text_read");
                 let path = path.clone();
                 let p2 = path.clone();
                 let md = is_markdown(e);
@@ -1280,12 +1353,16 @@ impl Preview {
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let text = read.await;
                     let _ = this.update(cx, |v, cx| {
-                        let (text, spans) = match text {
-                            Some((t, s)) => (Some(t), s),
-                            None => (None, None),
-                        };
-                        v.text = text.map(|t| (path.clone(), t));
-                        v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
+                        if !v.matches_target(&path, revision) { return; }
+                        v._task = None;
+                        if let Some((text, spans)) = text {
+                            let head: details::TextHead = (text, spans.map(std::sync::Arc::new));
+                            if !in_archive && let Some((_, entry)) = &v.target {
+                                v.details.remember_text(&path, entry, dark, &head);
+                            }
+                            v.text = Some((path.clone(), head.0));
+                            v.spans = head.1.map(|s| (path, s));
+                        }
                         cx.notify();
                     });
                 }));
@@ -1430,11 +1507,6 @@ fn read_text_head(path: &Path) -> Option<String> {
 
 /// Archive contents / shortcut target block of the pane.
 fn render_extra(p: &Palette, x: &Extra) -> AnyElement {
-    render_extra_sized(p, x, false)
-}
-
-/// `tall`: the block fills the height of its box (the pane at the bottom) instead of stopping at 300 px.
-fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
     match x {
         Extra::Archive(list, total) => {
             let rows = list.iter().map(|(name, dir, size)| {
@@ -1449,8 +1521,7 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
             v_flex()
                 .id("pv-archive")
                 .w_full()
-                .when(!tall, |d| d.max_h(px(300.)))
-                .when(tall, |d| d.h_full())
+                .h_full()
                 .overflow_y_scroll()
                 .p_2()
                 .gap_1()
@@ -1472,7 +1543,8 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
     }
 }
 
-fn prop_row(p: &Palette, k: &'static str, v: String) -> impl IntoElement {
+fn prop_row(p: &Palette, k: &'static str, v: impl Into<SharedString>) -> impl IntoElement {
+    let v: SharedString = v.into();
     h_flex()
         .w_full()
         .gap_2()
@@ -1614,29 +1686,22 @@ impl Preview {
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
-        // Without the file details under it the picture takes the pane's whole height, as Explorer's preview pane does (asked on the
-        // rustyfiles Discord: "full half of the screen view would make it work like Windows"); a text or an archive's list below
-        // keeps the fixed sizes.
-        let fill = !cx.global::<crate::settings::Settings>().preview_details
-            && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
-            && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
-        // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
-        let picture_default = if handler { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
-        let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
-        let visual_box: AnyElement = if let Some(grid) = grid {
-            div()
-                .w_full()
-                .map(|d| if fill { d.flex_1().min_h_0() } else { d.h(px(picture_h)).flex_shrink_0() })
-                .child(grid)
-                .into_any_element()
+        let mut block = self.content_block(&path, &e, &p, window, cx);
+        let primary = block.take_if(|_| !icons::has_thumbnail(&e) && !icons::has_own_icon(&e));
+        let settings = cx.global::<crate::settings::Settings>();
+        let fill = !settings.preview_details && block.is_none();
+        let picture_h = preview_height(settings.preview_width, settings.preview_picture_height);
+        let visual_box: AnyElement = if let Some(primary) = primary {
+            primary
+        } else if let Some(grid) = grid {
+            grid
         } else if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
                 .w_full()
-                .h(px(if fill { 232. } else { picture_h }))
-                .flex_shrink_0()
+                .h_full()
                 .rounded(theme::RADIUS)
                 .bg(gpui::black())
                 .child(
@@ -1655,7 +1720,7 @@ impl Preview {
             let hp = real.unwrap_or_else(|| path.clone());
             div()
                 .w_full()
-                .map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)) })
+                .h_full()
                 .rounded(theme::RADIUS)
                 .bg(p.hover)
                 .child(
@@ -1691,89 +1756,54 @@ impl Preview {
             } else {
                 None
             };
-            // The picture keeps a 12 px breathing room inside its box, as it did before the box could be dragged taller.
-            let image_h = (picture_h - 12.).max(0.);
             let visual: AnyElement = match (thumb, windows_icon) {
-                (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
+                (Some(im), _) => img(im).size_full().object_fit(ObjectFit::Contain).into_any_element(),
                 (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                 (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
                 (None, None) => Icon::new(icons::icon_for(cat)).size(px(96.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
             };
             div()
                 .w_full()
-                .map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)) })
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(theme::RADIUS)
                 .bg(p.hover)
+                .overflow_hidden()
                 .child(visual)
                 .into_any_element()
         };
-        // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
-        // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
-        // fills the pane (no file details) there is no line: it already takes the pane's whole height.
-        let resizable_picture = !fill && !text_only;
-        col = col
-            .when(!text_only, |c| {
-                if !resizable_picture {
-                    c.child(visual_box)
-                } else {
-                    c.child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .flex_shrink_0()
-                            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePicture>, _, cx| {
-                                let h = rf_core::previewpane::picture_height_from_drag(f32::from(e.event.position.y), f32::from(e.bounds.top()));
-                                this.set_picture_height(h, cx);
-                            }))
-                            .child(visual_box)
-                            .child(picture_resize_handle(&p)),
-                    )
-                }
-            })
+        let name = SharedString::from(crate::rtl::display_text(&e.name));
+        let visual = v_flex().w_full().gap_3()
+            .map(|d| if fill { d.flex_1().min_h_0() } else { d.h(px(picture_h)).flex_shrink_0() })
+            .child(div().w_full().flex_1().min_h_0().child(visual_box))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::rtl::display_text(&e.name)),
-            );
+            .when(!fill, |d| {
+                d.relative()
+                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePicture>, _, cx| {
+                        let h = rf_core::previewpane::picture_height_from_drag(f32::from(e.event.position.y), f32::from(e.bounds.top()));
+                        this.set_picture_height(h, cx);
+                    }))
+                    .child(picture_resize_handle(&p))
+            });
+        col = col
+            .child(visual)
+            .child(div().id("pv-name").w_full().h(px(rf_core::previewpane::TITLE_H)).truncate().flex_shrink_0()
+                .text_sm().font_weight(FontWeight::SEMIBOLD).child(name.clone())
+                .tooltip(move |_, cx| rf_ui::tooltip::text(&name, cx)));
+        // A file with its own picture can also have text or a shortcut target.
+        // Keep that second view below the common properties.
+        let secondary = block.map(|body| {
+            let height = if &*e.ext == "lnk" { 112. } else { 300. };
+            div().w_full().h(px(height)).flex_shrink_0().child(body)
+        });
 
-        if let Some((tp, text)) = &self.text {
-            if *tp == path {
-                col = col.child(
-                    div()
-                        .id("preview-text")
-                        .w_full()
-                        .max_h(px(if text_only { 640. } else { 360. }))
-                        .overflow_y_scroll()
-                        .p_2()
-                        .rounded(theme::RADIUS_SM)
-                        .bg(p.tile_bg)
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .map(|d| match text {
-                            PreviewText::Markdown(doc) => doc.in_pane(d, window),
-                            PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
-                            PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
-                                .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
-                        }),
-                );
-            }
-        }
-        if let Some((xp, x)) = &self.extra {
-            if *xp == path {
-                col = col.child(render_extra(&p, x));
-            }
-        }
-
-        let mut props = v_flex().w_full().gap_1p5();
-        for (k, v) in self.property_rows(&path, &e, cx) {
-            props = props.child(prop_row(&p, k, v));
+        let mut props = v_flex().w_full().flex_shrink_0().gap_1p5();
+        let rows = self.property_rows(&path, &e, cx);
+        props = self.trace.track_layout(props, "right");
+        for (k, v) in rows.lines.iter() {
+            props = props.child(prop_row(&p, k, v.clone()));
         }
         let hash_section: Option<AnyElement> = if e.is_dir() {
             // a folder's size on request (discussion 1127): the button until it is asked for
@@ -1816,9 +1846,10 @@ impl Preview {
         };
         // (the details can be switched off: Settings, "File details in the preview")
         if !cx.global::<crate::settings::Settings>().preview_details {
-            return self.with_scrollbar(col.into_any_element());
+            return self.with_scrollbar(col.children(secondary).into_any_element());
         }
-        self.with_scrollbar(col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element())
+        let divider = div().w_full().h(px(1.)).flex_shrink_0().bg(p.divider);
+        self.with_scrollbar(col.child(divider).child(props).children(secondary).children(hash_section).into_any_element())
     }
 }
 
@@ -2092,6 +2123,15 @@ mod tests {
     use super::{item_property_rows, left_at};
     use rf_core::{Entry, EntryKind};
     use std::path::Path;
+
+    #[test]
+    fn preview_height_stays_aligned_and_respects_the_users_drag() {
+        assert_eq!(super::preview_height(260., None), 232.);
+        assert_eq!(super::preview_height(504., None), 270.);
+        assert_eq!(super::preview_height(1200., None), 420.);
+        assert_eq!(super::preview_height(504., Some(510.)), 510.);
+        assert_eq!(super::preview_height(504., Some(f32::NAN)), 270.);
+    }
 
     #[test]
     fn a_file_stopped_part_way_goes_on_from_there_and_one_at_either_end_starts_over() {
