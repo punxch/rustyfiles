@@ -68,7 +68,7 @@ pub fn candidate(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub use client::{after_run, cached, epoch, load, lock_for_addon_change, shutdown};
+pub use client::{after_run, cached, clean_sessions, epoch, load, lock_for_addon_change, shutdown};
 
 #[cfg(not(windows))]
 pub fn lock_for_addon_change(_: &str) {}
@@ -186,10 +186,12 @@ mod client {
 
     struct Cache(PathBuf);
 
+    fn plain_dir(dir: &Path) -> bool {
+        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.file_attributes() & rf_core::attrs::REPARSE_POINT == 0)
+    }
+
     fn discard_cache(dir: &Path) {
-        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.file_attributes() & rf_core::attrs::REPARSE_POINT == 0) {
-            return;
-        }
+        if !plain_dir(dir) { return; }
         // Leave the session lock on disk until the last image has gone, so a crash can be recovered.
         if let Err(e) = fs::remove_dir_all(dir.join("assets")) && e.kind() != std::io::ErrorKind::NotFound {
             return;
@@ -235,23 +237,65 @@ mod client {
         Some(Cache(path))
     }
 
-    fn new_cache(root: &Path, session: &str) -> Option<Cache> {
-        fs::create_dir_all(root).ok()?;
-        if fs::symlink_metadata(root).ok()?.file_attributes() & rf_core::attrs::REPARSE_POINT != 0 { return None; }
-        for entry in fs::read_dir(root).ok()?.flatten() {
+    fn session_root() -> Option<PathBuf> {
+        Some(crate::settings::local_data_dir()?.join("gridthumb"))
+    }
+
+    pub fn clean_sessions() {
+        if let Some(root) = session_root() { sweep(&root); }
+    }
+
+    fn abandoned(dir: &Path) -> Option<Vec<File>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE};
+
+        let mut locks = Vec::new();
+        let mut host = false;
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            match entry.file_name().to_str()? {
+                "assets" if plain_dir(&entry.path()) => continue,
+                ".client" => host = true,
+                ".gridthumb.lock" => {}
+                _ => return None,
+            }
+            // The service may outlive its host. Deny concurrent opens only
+            // during cleanup, as the shared service needs to read the lease.
+            let file = File::options().read(true).write(true).share_mode(FILE_SHARE_DELETE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(entry.path()).ok()?;
+            let m = file.metadata().ok()?;
+            if !m.is_file() || m.len() != 0 || m.file_attributes() & rf_core::attrs::REPARSE_POINT != 0 { return None; }
+            locks.push(file);
+        }
+        // Older private sessions had only the service lock. Allow time for startup.
+        if !host && (locks.is_empty() || fs::symlink_metadata(dir).ok()?.modified().ok()?.elapsed().ok()? < Duration::from_secs(60)) {
+            return None;
+        }
+        Some(locks)
+    }
+
+    fn sweep(root: &Path) {
+        if !plain_dir(root) { return; }
+        let Ok(entries) = fs::read_dir(root) else { return };
+        for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
             let path = entry.path();
-            if !entry.metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & rf_core::attrs::REPARSE_POINT == 0
-                && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(60)))) { continue; }
-            if let Ok(lock) = File::options().read(true).write(true).open(path.join(".gridthumb.lock"))
-                && lock.try_lock().is_ok()
-            {
+            if plain_dir(&path) && let Some(_locks) = abandoned(&path) {
                 discard_cache(&path);
             }
         }
-        private_cache_dir(root, session)
+    }
+
+    fn new_cache(root: &Path, session: &str) -> Option<(Cache, File)> {
+        fs::create_dir_all(root).ok()?;
+        if !plain_dir(root) { return None; }
+        sweep(root);
+        let cache = private_cache_dir(root, session)?;
+        let lease = File::options().read(true).write(true).create_new(true).open(cache.0.join(".client")).ok()?;
+        lease.try_lock().ok()?;
+        Some((cache, lease))
     }
 
     #[derive(Deserialize, PartialEq)]
@@ -290,7 +334,7 @@ mod client {
     }
 
     enum Owner {
-        Private(Process),
+        Private { process: Process, _lease: File },
         Desktop { endpoint: Endpoint, _lease: File },
     }
 
@@ -418,7 +462,7 @@ mod client {
 
         fn running(&self) -> bool {
             match self.process.lock().as_mut() {
-                Some(Owner::Private(p)) => matches!(p.0.try_wait(), Ok(None)),
+                Some(Owner::Private { process, .. }) => matches!(process.0.try_wait(), Ok(None)),
                 Some(Owner::Desktop { endpoint, .. }) => Endpoint::discover().ok().flatten().as_ref() == Some(endpoint),
                 None => false,
             }
@@ -428,9 +472,7 @@ mod client {
             let end = Instant::now() + START;
             let session = random_hex(16)?;
             let token = random_hex(32)?;
-            let cache = new_cache(root, &session)?;
-            let lease = File::options().read(true).write(true).create_new(true).open(cache.0.join(".client")).ok()?;
-            lease.try_lock().ok()?;
+            let (cache, lease) = new_cache(root, &session)?;
             let mut client = Self {
                 epoch, endpoint: format!("http://127.0.0.1:{}/rpc", endpoint.port),
                 auth: format!("Bearer {}", endpoint.token), decoder: None, posters: Mutex::default(), frames: Mutex::default(),
@@ -448,7 +490,7 @@ mod client {
             let end = Instant::now() + START;
             let session = random_hex(16)?;
             let token = random_hex(32)?;
-            let cache = new_cache(root, &session)?;
+            let (cache, lease) = new_cache(root, &session)?;
             let init = json!({"protocolMajor":1, "session":session, "token":token, "cacheDir":cache.0, "persistentCache":true});
             let mut process = Process(cmd.args(["serve", "--transport", "http"])
                 .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?);
@@ -474,7 +516,7 @@ mod client {
             let port = u16::try_from(hello["port"].as_u64()?).ok()?;
             if port == 0 { return None; }
             let client = Self {
-                epoch, process: Mutex::new(Some(Owner::Private(process))), cache,
+                epoch, process: Mutex::new(Some(Owner::Private { process, _lease: lease })), cache,
                 decoder: None,
                 frames: Mutex::default(),
                 posters: Mutex::default(),
@@ -523,7 +565,7 @@ mod client {
                 if let Some(old) = slot.take() { old.stop(); }
                 let exe = crate::addons::program(ID)?;
                 if exe.file_name()? != "gridthumb.exe" { return None; }
-                let dir = crate::settings::local_data_dir()?.join("gridthumb");
+                let dir = session_root()?;
                 let service = match endpoint {
                     Some(endpoint) => Self::attach(endpoint, &exe, &dir, request.epoch)?,
                     None if MANAGED.load(Ordering::Acquire) => return None,
@@ -843,6 +885,52 @@ mod client {
         }
 
         #[test]
+        fn gridthumb_cleanup_needs_both_the_host_and_service_to_let_go() {
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            let (session, lease) = new_cache(&root.0, &random_hex(16).unwrap()).unwrap();
+            let picture = session.0.join("assets/grid.jpg");
+            fs::create_dir(session.0.join("assets")).unwrap();
+            fs::write(&picture, b"ok").unwrap();
+            sweep(&root.0);
+            assert!(picture.exists());
+
+            // A shared service must still be able to check the live lease.
+            let client = File::open(session.0.join(".client")).unwrap();
+            assert!(matches!(client.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            drop(client);
+            let service = File::create(session.0.join(".gridthumb.lock")).unwrap();
+            service.try_lock().unwrap();
+            drop(lease);
+            sweep(&root.0);
+            assert!(picture.exists());
+            drop(service);
+            sweep(&root.0);
+            assert!(!session.0.exists());
+        }
+
+        #[test]
+        fn gridthumb_cleanup_preserves_unrecognized_and_recent_legacy_folders() {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
+            let legacy = root.0.join(random_hex(16).unwrap());
+            let unknown = root.0.join(random_hex(16).unwrap());
+            let other = root.0.join("other");
+            for dir in [&legacy, &unknown, &other] { fs::create_dir_all(dir.join("assets")).unwrap(); }
+            fs::write(legacy.join(".gridthumb.lock"), b"").unwrap();
+            fs::write(other.join(".client"), b"").unwrap();
+            sweep(&root.0);
+            assert!(legacy.exists());
+            for dir in [&legacy, &unknown] {
+                File::options().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir).unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(120)).unwrap();
+            }
+            sweep(&root.0);
+            assert!(!legacy.exists());
+            assert!(unknown.exists() && other.exists());
+        }
+
+        #[test]
         fn gridthumb_cache_is_private_even_under_a_shared_directory() {
             use windows::Win32::Foundation::{HLOCAL, LocalFree};
             use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, ConvertSidToStringSidW};
@@ -851,7 +939,7 @@ mod client {
             use windows::core::{PCWSTR, PWSTR};
 
             let root = Cache(std::env::temp_dir().join(random_hex(16).unwrap()));
-            let session = new_cache(&root.0, &random_hex(16).unwrap()).unwrap();
+            let (session, _lease) = new_cache(&root.0, &random_hex(16).unwrap()).unwrap();
             let assets = session.0.join("assets");
             fs::create_dir(&assets).unwrap();
             let file = assets.join("grid.jpg");

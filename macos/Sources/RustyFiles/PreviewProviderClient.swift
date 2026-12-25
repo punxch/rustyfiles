@@ -181,12 +181,89 @@ private struct GridEndpoint: Decodable, Equatable, Sendable {
     }
 }
 
+struct GridSessionCache {
+    let directory: URL
+    private let lease: FileHandle
+
+    static func root() throws -> URL {
+        try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            .resolvingSymlinksInPath().appendingPathComponent("rustyfiles/gridthumb", isDirectory: true)
+    }
+
+    private static func plainDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_uid == geteuid() && info.st_mode & S_IFMT == S_IFDIR
+    }
+
+    static func clean(in root: URL) {
+        let fm = FileManager.default
+        guard plainDirectory(root.deletingLastPathComponent()), plainDirectory(root),
+              let names = try? fm.contentsOfDirectory(atPath: root.path) else { return }
+        for name in names where name.utf8.count == 32 && name.allSatisfy(\.isHexDigit) {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            guard plainDirectory(dir), let files = try? fm.contentsOfDirectory(atPath: dir.path),
+                  files.allSatisfy({ ["assets", ".client", ".gridthumb.lock"].contains($0) }) else { continue }
+            // Older private sessions had only a service lock. Give the service time to acquire it.
+            if !files.contains(".client") {
+                guard files.contains(".gridthumb.lock"),
+                      let changed = try? dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                      changed.timeIntervalSinceNow < -60 else { continue }
+            }
+            var locks = [Int32]()
+            defer { for fd in locks { Darwin.close(fd) } }
+            let idle = files.filter { $0 != "assets" }.allSatisfy { name in
+                let fd = GridRPC.openFile(name, in: dir, flags: O_RDWR | O_NONBLOCK)
+                guard fd >= 0 else { return false }
+                locks.append(fd)
+                var info = stat()
+                return fstat(fd, &info) == 0 && info.st_uid == geteuid() && info.st_mode & S_IFMT == S_IFREG
+                    && info.st_nlink == 1 && info.st_size == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
+            }
+            if idle { discard(dir) }
+        }
+    }
+
+    private static func discard(_ dir: URL) {
+        guard plainDirectory(dir) else { return }
+        let assets = dir.appendingPathComponent("assets", isDirectory: true)
+        // Keep the locks on disk until the last picture is gone, even if removal is interrupted.
+        var info = stat()
+        if lstat(assets.path, &info) == 0 {
+            guard info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFDIR else { return }
+            do { try FileManager.default.removeItem(at: assets) } catch { return }
+        } else if errno != ENOENT { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    init(root: URL, session: String) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard Self.plainDirectory(root.deletingLastPathComponent()), Self.plainDirectory(root) else { throw GridFailure.unavailable }
+        Self.clean(in: root)
+        directory = root.appendingPathComponent(session, isDirectory: true)
+        guard mkdir(directory.path, 0o700) == 0 else { throw GridFailure.unavailable }
+        // Acquire the lock at creation so a simultaneous startup cannot claim this session.
+        let fd = Darwin.open(directory.appendingPathComponent(".client").path,
+                             O_RDWR | O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            rmdir(directory.path)
+            throw GridFailure.unavailable
+        }
+        lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    func remove() {
+        Self.discard(directory)
+        try? lease.close()
+    }
+}
+
 private final class GridSession: @unchecked Sendable {
     private let process: Process?
-    private let input: FileHandle
+    private let input: FileHandle?
     private let endpoint: URL
     private let token: String
-    private let directory: URL
+    private let cache: GridSessionCache
     private let http: URLSession
     private let frames = GridFrameCache(settings: GridEndpoint.directory.appendingPathComponent("cache-v1.json"))
     private(set) var mode: GridRPC.Mode = .still
@@ -196,12 +273,12 @@ private final class GridSession: @unchecked Sendable {
         frames.lookup(url, source: source, mode: animate ? mode : .still)
     }
 
-    private init(process: Process?, input: FileHandle, endpoint: URL, token: String, directory: URL) {
+    private init(process: Process?, input: FileHandle?, endpoint: URL, token: String, cache: GridSessionCache) {
         self.process = process
         self.input = input
         self.endpoint = endpoint
         self.token = token
-        self.directory = directory
+        self.cache = cache
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.urlCredentialStorage = nil
@@ -215,39 +292,14 @@ private final class GridSession: @unchecked Sendable {
         return (0..<bytes).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &rng)) }.joined()
     }
 
-    private static func cache(for session: String) throws -> URL {
-        let fm = FileManager.default
-        let root = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .resolvingSymlinksInPath()
-            .appendingPathComponent("rustyfiles/gridthumb", isDirectory: true)
-        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
-            where name.count == 32 && name.allSatisfy(\.isHexDigit) {
-            let old = root.appendingPathComponent(name, isDirectory: true)
-            guard let changed = try? old.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                changed.timeIntervalSinceNow < -60 else { continue }
-            let fd = GridRPC.openFile(".gridthumb.lock", in: old, flags: O_RDWR)
-            guard fd >= 0 else { continue }
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 { try? fm.removeItem(at: old) }
-            Darwin.close(fd)
-        }
-        let dir = root.appendingPathComponent(session, isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        return dir
-    }
-
     static func start(_ program: URL, desktop: GridEndpoint?) async throws -> GridSession {
         let secret = randomHex(bytes: 32), session = randomHex(bytes: 16)
-        let directory = try cache(for: session)
+        let cache = try GridSessionCache(root: GridSessionCache.root(), session: session)
+        let directory = cache.directory
         if let desktop {
             do {
-                let fd = Darwin.open(directory.appendingPathComponent(".client").path,
-                                     O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-                guard fd >= 0 else { throw GridFailure.unavailable }
-                let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw GridFailure.unavailable }
                 let endpoint = try GridRPC.Hello(protocolMajor: 1, session: session, port: desktop.port).endpoint(for: session)
-                let service = GridSession(process: nil, input: lease, endpoint: endpoint, token: secret, directory: directory)
+                let service = GridSession(process: nil, input: nil, endpoint: endpoint, token: secret, cache: cache)
                 struct Registration: Decodable { let session: String; let protocolMajor: Int }
                 let reply: Registration = try await service.call("session.open", [
                     "token": secret, "session": session, "cacheDir": directory.path, "protocolMajor": 1
@@ -257,7 +309,7 @@ private final class GridSession: @unchecked Sendable {
                 service.mode = try caps.check(allowAnimation: true)
                 return service
             } catch {
-                try? FileManager.default.removeItem(at: directory)
+                cache.remove()
                 throw error
             }
         }
@@ -288,7 +340,7 @@ private final class GridSession: @unchecked Sendable {
             }
             let hello = try readHello(output.fileHandleForReading, deadline: deadline)
             let service = try GridSession(process: process, input: input.fileHandleForWriting,
-                endpoint: hello.endpoint(for: session), token: secret, directory: directory)
+                endpoint: hello.endpoint(for: session), token: secret, cache: cache)
             try Task.checkCancellation()
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw GridFailure.timeout }
@@ -297,7 +349,7 @@ private final class GridSession: @unchecked Sendable {
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw GridFailure.timeout }
             return service
         } catch {
-            shutdown(process, input: input.fileHandleForWriting, directory: directory)
+            shutdown(process, input: input.fileHandleForWriting, cache: cache)
             throw error
         }
     }
@@ -323,16 +375,16 @@ private final class GridSession: @unchecked Sendable {
     }
 
     func close() {
-        Self.shutdown(process, input: input, directory: directory)
+        Self.shutdown(process, input: input, cache: cache)
     }
 
-    private static func shutdown(_ process: Process?, input: FileHandle, directory: URL) {
-        try? input.close()
+    private static func shutdown(_ process: Process?, input: FileHandle?, cache: GridSessionCache) {
+        try? input?.close()
         if let process {
             for _ in 0..<100 where process.isRunning { Thread.sleep(forTimeInterval: 0.01) }
             if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
         }
-        try? FileManager.default.removeItem(at: directory)
+        cache.remove()
     }
 
     private func call<Value: Decodable>(_ method: String, _ params: [String: Any], timeout: TimeInterval = 2,
@@ -380,7 +432,7 @@ private final class GridSession: @unchecked Sendable {
                 try Task.checkCancellation()
                 let image: GridPresentation
                 do {
-                    image = try artifact.read(in: directory)
+                    image = try artifact.read(in: cache.directory)
                 } catch {
                     try Task.checkCancellation()
                     guard GridSource(url) == source else { throw GridFailure.sourceChanged }

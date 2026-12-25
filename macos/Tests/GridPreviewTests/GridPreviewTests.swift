@@ -4,6 +4,53 @@ import XCTest
 @testable import RustyFiles
 
 final class GridPreviewTests: XCTestCase {
+    func testSessionCleanupWaitsForBothLocks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions")
+        defer { try? fm.removeItem(at: root.deletingLastPathComponent()) }
+        let session = String(repeating: "a", count: 32)
+        var cache: GridSessionCache? = try GridSessionCache(root: root, session: session)
+        let dir = try XCTUnwrap(cache?.directory)
+        let assets = dir.appendingPathComponent("assets")
+        try fm.createDirectory(at: assets, withIntermediateDirectories: false)
+        let picture = assets.appendingPathComponent("grid.jpg")
+        try Data([1]).write(to: picture)
+        GridSessionCache.clean(in: root)
+        XCTAssertTrue(fm.fileExists(atPath: picture.path))
+        let fd = open(dir.appendingPathComponent(".gridthumb.lock").path, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        cache = nil
+        GridSessionCache.clean(in: root)
+        XCTAssertTrue(fm.fileExists(atPath: picture.path))
+        close(fd)
+        GridSessionCache.clean(in: root)
+        XCTAssertFalse(fm.fileExists(atPath: dir.path))
+    }
+
+    func testSessionCleanupSkipsLinksAndUnrecognizedFolders() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let root = base.appendingPathComponent("sessions")
+        let target = base.appendingPathComponent("keep")
+        let unknown = root.appendingPathComponent(String(repeating: "a", count: 32))
+        let legacy = root.appendingPathComponent(String(repeating: "b", count: 32))
+        for dir in [target, unknown, legacy] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data().write(to: target.appendingPathComponent(".client"))
+        try Data().write(to: legacy.appendingPathComponent(".gridthumb.lock"))
+        let link = root.appendingPathComponent(String(repeating: "c", count: 32))
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        GridSessionCache.clean(in: root)
+        XCTAssertTrue(fm.fileExists(atPath: legacy.path))
+        for dir in [legacy, unknown] {
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -120)], ofItemAtPath: dir.path)
+        }
+        GridSessionCache.clean(in: root)
+        XCTAssertFalse(fm.fileExists(atPath: legacy.path))
+        XCTAssertTrue(fm.fileExists(atPath: unknown.path))
+        XCTAssertTrue(fm.fileExists(atPath: link.appendingPathComponent(".client").path))
+    }
+
     typealias Object = [String: Any]
     let request = GridRPC.Subscription(pane: "right", seq: 42, ticket: "t-42")
 
@@ -219,7 +266,7 @@ final class GridPreviewTests: XCTestCase {
               env["GRID_MOCK_CASE"] == nil else { throw XCTSkip("Requires a working preview service.") }
         let client = PreviewProviderClient { URL(fileURLWithPath: program) }
         let pane = GridPane(), file = URL(fileURLWithPath: video)
-        defer { client.stop() }
+        addTeardownBlock { await client.stop().value }
         let first = try await client.preview(file, pane: pane) { _ in }
         let second = try await client.preview(file, pane: pane) { _ in XCTFail("A complete hit needs no upgrade") }
         switch (first, second) {

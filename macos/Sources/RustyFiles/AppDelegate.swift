@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var home: URL { BrowserTab.homeURL }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.global(qos: .utility).async {
+            if let root = try? GridSessionCache.root() { GridSessionCache.clean(in: root) }
+        }
         setShowSystemFiles(show: AppSettings.showSystemFiles)
         Updater.start()
         Support.countStart()
